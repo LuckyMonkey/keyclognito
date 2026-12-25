@@ -1,0 +1,14 @@
+{
+  "name": "keyclognito",
+  "version": "0.1.0",
+  "description": "Keycloak behind a Cognito-shaped API: apps written for Amazon Cognito sign in with a Keycloak realm, unchanged.",
+  "type": "module",
+  "main": "src/keyclognito.mjs",
+  "bin": { "keyclognito": "src/server.mjs" },
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/"
+  },
+  "dependencies": {}
+}
