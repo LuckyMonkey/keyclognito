@@ -1,0 +1,716 @@
+import {
+  createHash,
+  createHmac,
+  createPrivateKey,
+  createPublicKey,
+  randomUUID,
+  sign,
+  timingSafeEqual,
+  verify,
+} from 'node:crypto';
+import http from 'node:http';
+import https from 'node:https';
+import { verifySigV4 } from './sigv4.mjs';
+
+const MAX_BODY = 64 * 1024;
+const KC_TIMEOUT = 3000;
+
+function b64(value) {
+  return Buffer.from(value).toString('base64url');
+}
+
+function text(value) {
+  return JSON.stringify(value);
+}
+
+function clock() {
+  return Math.floor(Date.now() / 1000);
+}
+
+function parseJson(value) {
+  try {
+    return JSON.parse(value.toString());
+  } catch {
+    return {};
+  }
+}
+
+function request(url, options = {}) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const transport = target.protocol === 'https:' ? https : http;
+    const req = transport.request(target, {
+      method: options.method || 'GET',
+      headers: options.headers || {},
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks),
+      }));
+    });
+    req.setTimeout(KC_TIMEOUT, () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
+    if (options.body) req.write(options.body);
+    req.end();
+  });
+}
+
+function publicJwk(privateKey) {
+  const jwk = createPublicKey(privateKey).export({ format: 'jwk' });
+  const canonical = text({ e: jwk.e, kty: jwk.kty, n: jwk.n });
+  const kid = createHash('sha256').update(canonical).digest('base64url');
+  return { ...jwk, alg: 'RS256', use: 'sig', kid };
+}
+
+function signJwt(privateKey, jwk, payload) {
+  const header = b64(text({ alg: 'RS256', typ: 'JWT', kid: jwk.kid }));
+  const body = b64(text(payload));
+  const input = `${header}.${body}`;
+  const signature = sign('RSA-SHA256', Buffer.from(input), privateKey);
+  return `${input}.${b64(signature)}`;
+}
+
+function send(res, status, value, headers = {}) {
+  const body = typeof value === 'string' ? value : text(value);
+  res.writeHead(status, { 'content-type': 'application/json', ...headers });
+  res.end(body);
+}
+
+function sendError(res, type, message, status = 400) {
+  send(res, status, { __type: type, message }, { 'x-amzn-errortype': type });
+}
+
+function userFromClaims(claims, groups = []) {
+  const username = claims.preferred_username || claims.username || claims.email || claims.sub;
+  const normalized = groups.map((group) => group.replace(/^\//, ''));
+  return {
+    sub: claims.sub,
+    username,
+    email: claims.email || '',
+    email_verified: claims.email_verified === true || claims.email_verified === 'true',
+    groups: normalized,
+  };
+}
+
+function formBody(body) {
+  return new URLSearchParams(body.toString());
+}
+
+function constantTimeEqual(left, right) {
+  const a = createHmac('sha256', 'keyclognito-compare').update(left).digest();
+  const b = createHmac('sha256', 'keyclognito-compare').update(right).digest();
+  return timingSafeEqual(a, b);
+}
+
+export function createKeyclognito(config) {
+  const privateKey = config.signingKey?.type
+    ? config.signingKey
+    : createPrivateKey(config.signingKey);
+  const jwk = publicJwk(privateKey);
+  const issuer = String(config.issuer).replace(/\/$/, '');
+  const keycloakIssuer = String(config.keycloakIssuer || '').replace(/\/$/, '');
+  const clients = new Set(config.clientIds || config.clientIDs || []);
+  const redirects = new Set(config.redirectUris || []);
+  const region = config.region || 'us-east-1';
+  const trust = config.trust || 'oidc';
+  const logger = config.logger || { error() {} };
+  const refreshSecret = Buffer.isBuffer(config.refreshSecret)
+    ? config.refreshSecret
+    : Buffer.from(config.refreshSecret || '');
+  const proxySecret = Buffer.isBuffer(config.proxySecret)
+    ? config.proxySecret
+    : Buffer.from(config.proxySecret || '');
+  const codeStore = new Map();
+  const refreshStore = new Map();
+  const revoked = new Map();
+  let jwksCache;
+  let jwksAt = 0;
+  let lastRefetch = 0;
+
+  async function keycloak(path, options = {}) {
+    return request(`${keycloakIssuer}${path}`, options);
+  }
+
+  async function fetchJwks(force = false) {
+    if (!force && jwksCache && Date.now() - jwksAt < 300000) return jwksCache;
+    if (force && Date.now() - lastRefetch < 1000) throw new Error('jwks rate limit');
+    if (force) lastRefetch = Date.now();
+    const response = await request(`${keycloakIssuer}/protocol/openid-connect/certs`);
+    if (response.status !== 200) throw new Error('jwks request failed');
+    jwksCache = parseJson(response.body).keys || [];
+    jwksAt = Date.now();
+    return jwksCache;
+  }
+
+  function decodeJwt(token) {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 3) throw new Error('token');
+    return {
+      parts,
+      header: parseJson(Buffer.from(parts[0], 'base64url')),
+      claims: parseJson(Buffer.from(parts[1], 'base64url')),
+    };
+  }
+
+  function verifyWithJwk(token, key, expectedIssuer) {
+    const decoded = decodeJwt(token);
+    const { parts, header, claims } = decoded;
+    if (header.alg !== 'RS256') throw new Error('algorithm');
+    if (claims.iss !== expectedIssuer || !claims.exp || claims.exp <= clock()) {
+      throw new Error('claims');
+    }
+    const valid = verify(
+      'RSA-SHA256',
+      Buffer.from(`${parts[0]}.${parts[1]}`),
+      createPublicKey({ key, format: 'jwk' }),
+      Buffer.from(parts[2], 'base64url'),
+    );
+    if (!valid) throw new Error('signature');
+    return claims;
+  }
+
+  async function verifyOidc(token) {
+    const decoded = decodeJwt(token);
+    if (decoded.header.alg !== 'RS256') throw new Error('algorithm');
+    if (!jwksCache) await fetchJwks();
+    let key = jwksCache.find((item) => item.kid === decoded.header.kid);
+    if (!key) {
+      await fetchJwks(true);
+      key = jwksCache.find((item) => item.kid === decoded.header.kid);
+    }
+    if (!key) throw new Error('unknown key');
+    const claims = verifyWithJwk(token, key, keycloakIssuer);
+    const audience = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+    if (!audience.includes(config.keycloakClientId)) throw new Error('audience');
+    if (claims.azp && claims.azp !== config.keycloakClientId) throw new Error('azp');
+    return claims;
+  }
+
+  function proxyClaims(req) {
+    const secretHeader = config.proxySecretHeader || 'x-proxy-secret';
+    const supplied = Buffer.from(req.headers[secretHeader] || '');
+    if (!proxySecret.length || !req.headers[secretHeader]
+      || !constantTimeEqual(supplied, proxySecret)) {
+      throw new Error('proxy secret');
+    }
+    const headers = config.proxyHeaders || {};
+    const idName = headers.id || 'x-auth-user-id';
+    const userName = headers.user || 'x-auth-user';
+    const emailName = headers.email || 'x-auth-email';
+    const groupsName = headers.groups || 'x-auth-groups';
+    const sub = req.headers[idName];
+    if (!sub) throw new Error('proxy identity');
+    return {
+      sub,
+      preferred_username: req.headers[userName],
+      email: req.headers[emailName],
+      groups: String(req.headers[groupsName] || '').split(',').filter(Boolean),
+    };
+  }
+
+  async function identity(req) {
+    if (trust === 'proxy') {
+      const claims = proxyClaims(req);
+      return userFromClaims(claims, claims.groups);
+    }
+    const claims = await verifyBearer(req);
+    return userFromClaims(claims, claims.groups || claims['cognito:groups'] || []);
+  }
+
+  async function verifyBearer(req) {
+    const authorization = req.headers.authorization || '';
+    const match = /^Bearer\s+(.+)$/i.exec(authorization);
+    if (!match) throw new Error('bearer');
+    return verifyOidc(match[1]);
+  }
+
+  function issueTokens(user, clientId, source = {}) {
+    const issued = clock();
+    const idExpiry = issued + Number(config.idTokenTtl || 3600);
+    const refreshExpiry = issued + Number(config.refreshTtl || 2592000);
+    const tokenId = randomUUID();
+    const common = {
+      iss: issuer,
+      sub: user.sub,
+      iat: issued,
+      exp: idExpiry,
+      jti: tokenId,
+      origin_jti: tokenId,
+    };
+    const idClaims = {
+      ...common,
+      aud: clientId,
+      token_use: 'id',
+      auth_time: source.auth_time || issued,
+      'cognito:username': user.username,
+      email: user.email,
+      email_verified: Boolean(user.email_verified),
+    };
+    if (user.groups?.length) idClaims['cognito:groups'] = user.groups;
+    const accessClaims = {
+      ...common,
+      client_id: clientId,
+      username: user.username,
+      scope: source.scope || 'openid',
+      token_use: 'access',
+    };
+    const refreshId = randomUUID();
+    const payload = b64(text({ v: 1, rid: refreshId, exp: refreshExpiry, clientId, user }));
+    const mac = createHmac('sha256', refreshSecret).update(payload).digest('base64url');
+    refreshStore.set(refreshId, { ...user, clientId, exp: refreshExpiry });
+    return {
+      id_token: signJwt(privateKey, jwk, idClaims),
+      access_token: signJwt(privateKey, jwk, accessClaims),
+      refresh_token: `${payload}.${mac}`,
+      expires_in: idExpiry - issued,
+      token_type: 'Bearer',
+    };
+  }
+
+  function decodeRefresh(token) {
+    const parts = String(token || '').split('.');
+    if (parts.length !== 2) throw new Error('refresh');
+    const expected = createHmac('sha256', refreshSecret).update(parts[0]).digest();
+    const actual = Buffer.from(parts[1], 'base64url');
+    if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+      throw new Error('refresh');
+    }
+    const payload = parseJson(Buffer.from(parts[0], 'base64url'));
+    if (!payload.exp || payload.exp <= clock()) throw new Error('refresh');
+    const stored = refreshStore.get(payload.rid);
+    if (!stored || revoked.has(payload.rid)) throw new Error('refresh');
+    return { payload, stored };
+  }
+
+  async function getAdminToken() {
+    const body = new URLSearchParams({
+      grant_type: 'client_credentials',
+      client_id: config.keycloakAdminClientId,
+      client_secret: config.keycloakAdminClientSecret,
+    }).toString();
+    const response = await keycloak('/protocol/openid-connect/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body,
+    });
+    if (response.status >= 300) throw new Error('admin authentication failed');
+    return parseJson(response.body).access_token;
+  }
+
+  async function adminRequest(path, options = {}) {
+    const token = await getAdminToken();
+    const realm = config.keycloakRealm || keycloakIssuer.split('/').pop();
+    return keycloak(`/admin/realms/${encodeURIComponent(realm)}${path}`, {
+      ...options,
+      headers: { ...(options.headers || {}), authorization: `Bearer ${token}` },
+    });
+  }
+
+  async function refreshTokens(token, clientId) {
+    const { stored } = decodeRefresh(token);
+    if (!clientId || stored.clientId !== clientId) throw new Error('refresh');
+    if (config.keycloakAdminClientId) {
+      const userResponse = await adminRequest(`/users/${encodeURIComponent(stored.sub)}`);
+      const keycloakUser = parseJson(userResponse.body);
+      if (userResponse.status !== 200 || keycloakUser.enabled === false) {
+        throw new Error('refresh');
+      }
+      const groupResponse = await adminRequest(
+        `/users/${encodeURIComponent(stored.sub)}/groups`,
+      );
+      stored.groups = parseJson(groupResponse.body)
+        .map((group) => group.path || group.name)
+        .filter(Boolean)
+        .map((group) => group.replace(/^\//, ''));
+    }
+    return issueTokens(stored, clientId);
+  }
+
+  async function readBody(req) {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > MAX_BODY) throw Object.assign(new Error('body too large'), { status: 413 });
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks);
+  }
+
+  async function hostedToken(form, res) {
+    const grant = form.get('grant_type');
+    if (grant === 'refresh_token') {
+      try {
+        send(res, 200, await refreshTokens(form.get('refresh_token'), form.get('client_id')));
+      } catch {
+        sendError(res, 'NotAuthorizedException', 'Invalid refresh token');
+      }
+      return;
+    }
+    if (grant !== 'authorization_code') {
+      sendError(res, 'invalid_grant', 'Unsupported grant');
+      return;
+    }
+    const code = form.get('code');
+    const item = codeStore.get(code);
+    if (!item || item.exp <= Date.now() || item.clientId !== form.get('client_id')) {
+      sendError(res, 'invalid_grant', 'Invalid code');
+      return;
+    }
+    codeStore.delete(code);
+    if (item.challenge) {
+      const verifier = form.get('code_verifier') || '';
+      const challenge = b64(createHash('sha256').update(verifier).digest());
+      if (challenge !== item.challenge) {
+        sendError(res, 'invalid_grant', 'Invalid code verifier');
+        return;
+      }
+    }
+    send(res, 200, issueTokens(item.user, item.clientId, item));
+  }
+
+  function cognitoTokens(tokens) {
+    return {
+      IdToken: tokens.id_token,
+      AccessToken: tokens.access_token,
+      RefreshToken: tokens.refresh_token,
+      ExpiresIn: tokens.expires_in,
+      TokenType: tokens.token_type,
+    };
+  }
+
+  function jsonContentType(req) {
+    return (req.headers['content-type'] || '').split(';')[0].toLowerCase();
+  }
+
+  function requireSignature(req, body) {
+    const result = verifySigV4(req, body, config.awsCredentials || [], region);
+    if (!result.ok) throw Object.assign(new Error('unsigned'), { code: 'unsigned' });
+  }
+
+  async function adminGetUser(data, res) {
+    // Keycloak's /users/{id} takes the user's id; a Cognito Username is the Keycloak username, so look it up by name.
+    const name = encodeURIComponent(String(data.Username || ''));
+    const response = await adminRequest(`/users?username=${name}&exact=true`);
+    if (response.status !== 200) throw new Error('user');
+    const found = parseJson(response.body);
+    const user = Array.isArray(found) ? found.find((u) => u.username === data.Username) : null;
+    if (!user) throw Object.assign(new Error('no such user'), { code: 'not-found' });
+    const attributes = [['sub', user.id], ['email', user.email]]
+      .filter(([, value]) => value !== undefined && value !== null)
+      .map(([Name, Value]) => ({ Name, Value: String(Value) }));
+    send(res, 200, {
+      Username: user.username,
+      UserStatus: user.enabled === false ? 'DISABLED' : 'CONFIRMED',
+      Enabled: user.enabled !== false,
+      UserAttributes: attributes,
+    });
+  }
+
+  async function adminCreateUser(data, res) {
+    const attributes = Object.fromEntries(
+      (data.UserAttributes || []).map((attribute) => [attribute.Name, attribute.Value]),
+    );
+    const response = await adminRequest('/users', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: text({
+        username: data.Username,
+        enabled: true,
+        email: attributes.email,
+        emailVerified: attributes.email_verified === 'true',
+      }),
+    });
+    if (response.status >= 300) throw new Error('user');
+    const user = parseJson(response.body);
+    send(res, 200, {
+      User: {
+        Username: user.username || data.Username,
+        UserStatus: 'CONFIRMED',
+        Enabled: true,
+        Attributes: data.UserAttributes || [],
+      },
+    });
+  }
+
+  async function listUsers(data, res) {
+    const response = await adminRequest('/users');
+    if (response.status !== 200) throw new Error('users');
+    const filter = data.Filter;
+    const users = parseJson(response.body)
+      .filter((user) => !filter || !filter.includes('username')
+        || filter.split('=')[1]?.replaceAll('"', '') === user.username)
+      .map((user) => ({
+        Username: user.username,
+        Enabled: user.enabled !== false,
+        UserStatus: user.enabled === false ? 'DISABLED' : 'CONFIRMED',
+        Attributes: [
+          { Name: 'sub', Value: user.id || user.sub },
+          ...(user.email ? [{ Name: 'email', Value: user.email }] : []),
+        ],
+      }));
+    send(res, 200, { Users: users });
+  }
+
+  async function jsonOperation(req, res, body) {
+    const target = req.headers['x-amz-target'] || '';
+    const operation = target.split('.').pop();
+    const data = parseJson(body);
+    const adminOperations = new Set(['AdminGetUser', 'AdminCreateUser', 'ListUsers']);
+    try {
+      if (adminOperations.has(operation)) requireSignature(req, body);
+      if (operation === 'InitiateAuth' || operation === 'GetTokensFromRefreshToken') {
+        if (operation === 'InitiateAuth'
+          && !['REFRESH_TOKEN_AUTH', 'REFRESH_TOKEN'].includes(data.AuthFlow)) {
+          sendError(res, 'NotAuthorizedException', 'sign in through Keycloak');
+          return;
+        }
+        const refresh = operation === 'InitiateAuth'
+          ? data.AuthParameters?.REFRESH_TOKEN
+          : data.RefreshToken;
+        const result = await refreshTokens(refresh, data.ClientId || data.ClientMetadata?.client_id);
+        send(res, 200, { AuthenticationResult: cognitoTokens(result) });
+        return;
+      }
+      if (operation === 'RevokeToken') {
+        const decoded = decodeRefresh(data.Token);
+        revoked.set(decoded.payload.rid, decoded.payload.exp);
+        send(res, 200, {});
+        return;
+      }
+      if (operation === 'GlobalSignOut') {
+        const claims = verifyWithJwk(data.AccessToken, jwk, issuer);
+        for (const [rid, user] of refreshStore) {
+          if (user.sub === claims.sub) revoked.set(rid, user.exp);
+        }
+        send(res, 200, {});
+        return;
+      }
+      if (operation === 'GetUser') {
+        const claims = verifyWithJwk(data.AccessToken, jwk, issuer);
+        const user = userFromClaims(claims, claims['cognito:groups'] || []);
+        send(res, 200, {
+          Username: user.username,
+          UserAttributes: [
+            { Name: 'sub', Value: user.sub },
+            { Name: 'email', Value: user.email },
+          ],
+        });
+        return;
+      }
+      if (operation === 'AdminGetUser') {
+        await adminGetUser(data, res);
+        return;
+      }
+      if (operation === 'AdminCreateUser') {
+        await adminCreateUser(data, res);
+        return;
+      }
+      if (operation === 'ListUsers') {
+        await listUsers(data, res);
+        return;
+      }
+      if (operation === 'ListIdentityProviders') {
+        send(res, 200, { Providers: [] });
+        return;
+      }
+      const refused = [
+        'RespondToAuthChallenge',
+        'AssociateSoftwareToken',
+        'VerifySoftwareToken',
+        'SetUserMFAPreference',
+      ];
+      if (refused.includes(operation)) {
+        sendError(res, 'NotAuthorizedException', 'sign in through Keycloak');
+        return;
+      }
+      sendError(res, 'UnsupportedOperationException', `Unsupported operation: ${operation}`);
+    } catch (error) {
+      if (error.code === 'not-found') {
+        sendError(res, 'UserNotFoundException', 'User does not exist.');
+        return;
+      }
+      if (error.code === 'unsigned') {
+        sendError(res, 'MissingAuthenticationTokenException', 'Request must be signed');
+      } else if (error.message === 'refresh') {
+        sendError(res, 'NotAuthorizedException', 'Invalid refresh token');
+      } else {
+        logger.error('Keycloak request failed');
+        sendError(res, 'InternalErrorException', 'Keycloak request failed');
+      }
+    }
+  }
+
+  async function exchange(req, res, url) {
+    try {
+      const user = await identity(req);
+      const clientId = url.searchParams.get('client_id') || req.headers['x-client-id'] || [...clients][0];
+      send(res, 200, issueTokens(user, clientId));
+    } catch {
+      logger.error('Keycloak request failed');
+      sendError(res, 'UnauthorizedException', 'Invalid token', 401);
+    }
+  }
+
+  function authorize(url, res) {
+    const clientId = url.searchParams.get('client_id');
+    const redirectUri = url.searchParams.get('redirect_uri');
+    if (!clients.has(clientId) || !redirects.has(redirectUri)) {
+      sendError(res, 'invalid_request', 'Invalid client or redirect URI');
+      return;
+    }
+    const state = randomUUID();
+    const callback = `${issuer}/oauth2/callback`;
+    const target = new URL(`${keycloakIssuer}/protocol/openid-connect/auth`);
+    target.searchParams.set('client_id', config.keycloakClientId);
+    target.searchParams.set('redirect_uri', callback);
+    target.searchParams.set('response_type', 'code');
+    target.searchParams.set('scope', url.searchParams.get('scope') || 'openid');
+    target.searchParams.set('state', state);
+    const challenge = url.searchParams.get('code_challenge');
+    if (challenge) target.searchParams.set('code_challenge', challenge);
+    codeStore.set(`state:${state}`, {
+      clientId,
+      redirectUri,
+      appState: url.searchParams.get('state'),
+      challenge,
+      exp: Date.now() + 60000,
+    });
+    res.writeHead(302, { location: target.toString() });
+    res.end();
+  }
+
+  async function callback(url, res) {
+    const state = url.searchParams.get('state');
+    const pending = codeStore.get(`state:${state}`);
+    if (!pending || pending.exp <= Date.now()) {
+      sendError(res, 'invalid_request', 'Invalid state');
+      return;
+    }
+    codeStore.delete(`state:${state}`);
+    const response = await keycloak('/protocol/openid-connect/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: url.searchParams.get('code'),
+        client_id: config.keycloakClientId,
+        client_secret: config.keycloakClientSecret,
+        redirect_uri: `${issuer}/oauth2/callback`,
+      }).toString(),
+    });
+    if (response.status >= 300) {
+      sendError(res, 'invalid_grant', 'Code exchange failed');
+      return;
+    }
+    const keycloakToken = parseJson(response.body).id_token;
+    const claims = decodeJwt(keycloakToken).claims;
+    const code = randomUUID();
+    codeStore.set(code, {
+      ...pending,
+      user: userFromClaims(claims, claims.groups || claims['cognito:groups'] || []),
+      auth_time: claims.auth_time || clock(),
+      scope: 'openid',
+      exp: Date.now() + 60000,
+    });
+    const target = new URL(pending.redirectUri);
+    target.searchParams.set('code', code);
+    if (pending.appState) target.searchParams.set('state', pending.appState);
+    res.writeHead(302, { location: target.toString() });
+    res.end();
+  }
+
+  async function userInfo(req, res) {
+    try {
+      const authorization = req.headers.authorization || '';
+      const token = authorization.replace(/^Bearer\s+/i, '');
+      const claims = verifyWithJwk(token, jwk, issuer);
+      send(res, 200, {
+        sub: claims.sub,
+        username: claims.username,
+        email: claims.email,
+        email_verified: claims.email_verified,
+        ...(claims['cognito:groups']
+          ? { 'cognito:groups': claims['cognito:groups'] }
+          : {}),
+      });
+    } catch {
+      sendError(res, 'UnauthorizedException', 'Invalid token', 401);
+    }
+  }
+
+  async function handler(req, res) {
+    try {
+      const url = new URL(req.url || '/', issuer);
+      const path = url.pathname;
+      if (req.method === 'GET' && path === '/.well-known/jwks.json') {
+        send(res, 200, { keys: [jwk] });
+        return;
+      }
+      if (req.method === 'GET' && path === '/.well-known/openid-configuration') {
+        send(res, 200, {
+          issuer,
+          authorization_endpoint: `${issuer}/oauth2/authorize`,
+          token_endpoint: `${issuer}/oauth2/token`,
+          userinfo_endpoint: `${issuer}/oauth2/userInfo`,
+          jwks_uri: `${issuer}/.well-known/jwks.json`,
+        });
+        return;
+      }
+      if (req.method === 'POST' && path === '/exchange') {
+        await exchange(req, res, url);
+        return;
+      }
+      if (req.method === 'GET' && path === '/oauth2/authorize') {
+        authorize(url, res);
+        return;
+      }
+      if (req.method === 'GET' && path === '/oauth2/callback') {
+        await callback(url, res);
+        return;
+      }
+      if (req.method === 'POST' && path === '/oauth2/token') {
+        await hostedToken(formBody(await readBody(req)), res);
+        return;
+      }
+      if (req.method === 'GET' && path === '/oauth2/userInfo') {
+        await userInfo(req, res);
+        return;
+      }
+      if (req.method === 'POST' && path === '/') {
+        const body = await readBody(req);
+        if (jsonContentType(req) !== 'application/x-amz-json-1.1') {
+          sendError(res, 'InvalidParameterException', 'Unsupported content type');
+          return;
+        }
+        await jsonOperation(req, res, body);
+        return;
+      }
+      if (path === '/logout') {
+        res.writeHead(302, { location: url.searchParams.get('logout_uri') || issuer });
+        res.end();
+        return;
+      }
+      sendError(res, 'NotFoundException', 'Not found', 404);
+    } catch (error) {
+      if (error.status === 413) {
+        sendError(res, 'RequestEntityTooLarge', 'Request body too large', 413);
+      } else {
+        logger.error('Internal server error');
+        sendError(res, 'InternalErrorException', 'Internal server error');
+      }
+    }
+  }
+
+  function close() {
+    const current = clock();
+    for (const [id, expiry] of revoked) {
+      if (expiry <= current) revoked.delete(id);
+    }
+  }
+
+  return { handler, close };
+}
