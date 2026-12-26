@@ -40,6 +40,18 @@ function awsCredentials() {
     });
 }
 
+function jsonSetting(name, fallback) {
+  if (!process.env[name]) return fallback;
+  try {
+    const value = JSON.parse(process.env[name]);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('object');
+    return value;
+  } catch {
+    console.error(`invalid JSON setting ${name}`);
+    process.exit(2);
+  }
+}
+
 const trust = process.env.KCG_TRUST || 'oidc';
 const config = {
   issuer: required('KCG_ISSUER'),
@@ -60,6 +72,10 @@ const config = {
   proxySecret: trust === 'proxy' ? requiredFile('KCG_PROXY_SECRET_FILE') : undefined,
   proxyHeaders: proxyHeaders(),
   awsCredentials: awsCredentials(),
+  fridgeProvider: process.env.KCG_FRIDGE_PROVIDER || 'Fridge',
+  idpHints: jsonSetting('KCG_IDP_HINTS', {}),
+  passwordMessage: process.env.KCG_PASSWORD_MESSAGE
+    || 'This app signs in with Fridge. Use Continue with Fridge.',
 };
 
 const app = createKeyclognito(config);

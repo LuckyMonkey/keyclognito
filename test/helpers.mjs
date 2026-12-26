@@ -18,6 +18,10 @@ export const users = new Map([
     preferred_username: 'ada',
     email: 'ada@example.test',
     email_verified: true,
+    emailVerified: true,
+    firstName: 'Ada',
+    lastName: 'Lovelace',
+    attributes: { name: ['Ada Lovelace'], preferred_username: ['ada'], phone_number: ['+15550000001'] },
     enabled: true,
     groups: [{ path: '/developer' }],
   }],
@@ -61,7 +65,7 @@ function response(res, status, value) {
 
 export async function startKeycloak() {
   const publicJwk = keycloakPublic.export({ format: 'jwk' });
-  kcServer = http.createServer((req, res) => {
+  kcServer = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://keycloak.test');
     if (url.pathname.endsWith('/certs')) {
       response(res, 200, { keys: [{ ...publicJwk, kid: 'kc-test', alg: 'RS256' }] });
@@ -83,6 +87,25 @@ export async function startKeycloak() {
       }
       return;
     }
+    const federation = url.pathname.match(/\/users\/([^/]+)\/federated-identity\/([^/]+)$/);
+    if (federation && req.method === 'POST') {
+      const user = users.get(federation[1]);
+      if (!user) response(res, 404, {});
+      else response(res, 204, {});
+      return;
+    }
+    const update = url.pathname.match(/\/users\/([^/]+)$/);
+    if (update && req.method === 'PUT') {
+      const user = users.get(update[1]);
+      if (!user) response(res, 404, {});
+      else {
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        Object.assign(user, JSON.parse(Buffer.concat(chunks)));
+        response(res, 204, {});
+      }
+      return;
+    }
     const match = url.pathname.match(/\/users\/([^/]+)(?:\/(groups))?$/);
     if (match) {
       const user = users.get(match[1]);
@@ -101,10 +124,18 @@ export async function startKeycloak() {
       } else {
         // Like Keycloak: ?username=X&exact=true filters by username; without it, every user.
         const wanted = url.searchParams.get('username');
+        const emailWanted = url.searchParams.get('email');
         const exact = url.searchParams.get('exact') === 'true';
         const all = [...users.values()];
-        response(res, 200, wanted === null ? all
-          : all.filter((u) => (exact ? u.username === wanted : u.username.includes(wanted))));
+        const filtered = wanted === null && emailWanted === null ? all
+          : all.filter((u) => {
+            const candidate = wanted === null ? u.email : u.username;
+            const query = wanted === null ? emailWanted : wanted;
+            return exact ? candidate === query : candidate.includes(query);
+          });
+        const first = Number(url.searchParams.get('first') || 0);
+        const max = Number(url.searchParams.get('max') || filtered.length);
+        response(res, 200, filtered.slice(first, first + max));
       }
       return;
     }
@@ -227,7 +258,10 @@ export function signRequest({ method = 'POST', path = '/', body = '', accessKeyI
 }
 
 export function tamperSignature(headers) {
-  return { ...headers, authorization: headers.authorization.replace(/[0-9a-f]$/, '0') };
+  return {
+    ...headers,
+    authorization: headers.authorization.replace(/[0-9a-f]$/, (char) => (char === '0' ? '1' : '0')),
+  };
 }
 
 export function closeKeycloak() {

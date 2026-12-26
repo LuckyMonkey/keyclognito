@@ -105,6 +105,63 @@ function constantTimeEqual(left, right) {
   return timingSafeEqual(a, b);
 }
 
+const PASSWORD_OPERATIONS = new Set([
+  'SignUp', 'ConfirmSignUp', 'ResendConfirmationCode', 'ForgotPassword',
+  'ConfirmForgotPassword', 'RespondToAuthChallenge', 'AssociateSoftwareToken',
+  'VerifySoftwareToken', 'SetUserMFAPreference', 'AdminSetUserPassword',
+  'ChangePassword',
+]);
+
+function passwordMessage(config) {
+  return config.passwordMessage || 'This app signs in with Fridge. Use Continue with Fridge.';
+}
+
+function parseAttributeFilter(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const match = /^\s*([A-Za-z][A-Za-z0-9:_-]*)\s*(=|\^=)\s*"((?:\\.|[^"\\])*)"\s*$/.exec(String(value));
+  if (!match) throw Object.assign(new Error('filter'), { code: 'invalid-filter' });
+  let parsed = '';
+  for (let index = 0; index < match[3].length; index += 1) {
+    const char = match[3][index];
+    if (char !== '\\') parsed += char;
+    else {
+      index += 1;
+      if (index >= match[3].length || !['\\', '"'].includes(match[3][index])) {
+        throw Object.assign(new Error('filter'), { code: 'invalid-filter' });
+      }
+      parsed += match[3][index];
+    }
+  }
+  const names = new Set([
+    'username', 'email', 'sub', 'phone_number', 'name', 'given_name',
+    'family_name', 'preferred_username', 'cognito:user_status',
+  ]);
+  if (!names.has(match[1])) throw Object.assign(new Error('filter'), { code: 'invalid-filter' });
+  return { attribute: match[1], operator: match[2], value: parsed };
+}
+
+function userAttributes(user) {
+  const attributes = [
+    ['sub', user.id || user.sub],
+    ['email', user.email],
+    ['email_verified', user.emailVerified ?? user.email_verified],
+    ['given_name', user.firstName ?? user.given_name],
+    ['family_name', user.lastName ?? user.family_name],
+  ];
+  return attributes
+    .filter(([, value]) => value !== undefined && value !== null && value !== '')
+    .map(([Name, Value]) => ({ Name, Value: String(Value === true ? 'true' : Value === false ? 'false' : Value) }));
+}
+
+function cognitoUser(user) {
+  return {
+    Username: user.username,
+    Enabled: user.enabled !== false,
+    UserStatus: user.enabled === false ? 'DISABLED' : 'CONFIRMED',
+    Attributes: userAttributes(user),
+  };
+}
+
 export function createKeyclognito(config) {
   const privateKey = config.signingKey?.type
     ? config.signingKey
@@ -117,6 +174,8 @@ export function createKeyclognito(config) {
   const region = config.region || 'us-east-1';
   const trust = config.trust || 'oidc';
   const logger = config.logger || { error() {} };
+  const fridgeProvider = config.fridgeProvider || 'Fridge';
+  const idpHints = config.idpHints || {};
   const refreshSecret = Buffer.isBuffer(config.refreshSecret)
     ? config.refreshSecret
     : Buffer.from(config.refreshSecret || '');
@@ -129,6 +188,27 @@ export function createKeyclognito(config) {
   let jwksCache;
   let jwksAt = 0;
   let lastRefetch = 0;
+
+  function paginationToken(first, max) {
+    const payload = b64(text({ v: 1, first, max }));
+    const mac = createHmac('sha256', refreshSecret).update(`page.${payload}`).digest('base64url');
+    return `${payload}.${mac}`;
+  }
+
+  function decodePaginationToken(value) {
+    const parts = String(value || '').split('.');
+    if (parts.length !== 2) throw Object.assign(new Error('pagination'), { code: 'invalid-filter' });
+    const expected = createHmac('sha256', refreshSecret).update(`page.${parts[0]}`).digest();
+    const actual = Buffer.from(parts[1], 'base64url');
+    if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
+      throw Object.assign(new Error('pagination'), { code: 'invalid-filter' });
+    }
+    const parsed = parseJson(Buffer.from(parts[0], 'base64url'));
+    if (!Number.isInteger(parsed.first) || !Number.isInteger(parsed.max) || parsed.first < 0) {
+      throw Object.assign(new Error('pagination'), { code: 'invalid-filter' });
+    }
+    return parsed;
+  }
 
   async function keycloak(path, options = {}) {
     return request(`${keycloakIssuer}${path}`, options);
@@ -406,7 +486,7 @@ export function createKeyclognito(config) {
       Username: user.username,
       UserStatus: user.enabled === false ? 'DISABLED' : 'CONFIRMED',
       Enabled: user.enabled !== false,
-      UserAttributes: attributes,
+      UserAttributes: userAttributes(user),
     });
   }
 
@@ -436,36 +516,113 @@ export function createKeyclognito(config) {
     });
   }
 
+  async function adminUpdateUserAttributes(data, res) {
+    const username = String(data.Username || '');
+    const lookup = await adminRequest(`/users?username=${encodeURIComponent(username)}&exact=true`);
+    if (lookup.status !== 200) throw new Error('user');
+    const found = parseJson(lookup.body).find((user) => user.username === username);
+    if (!found) throw Object.assign(new Error('no such user'), { code: 'not-found' });
+    const incoming = Object.fromEntries((data.UserAttributes || []).map((item) => [item.Name, item.Value]));
+    if (Object.hasOwn(incoming, 'sub')) {
+      throw Object.assign(new Error('sub is immutable'), { code: 'invalid-parameter' });
+    }
+    const update = { ...found };
+    const attrs = { ...(found.attributes || {}) };
+    for (const [name, value] of Object.entries(incoming)) {
+      if (name === 'email') update.email = value;
+      else if (name === 'given_name') update.firstName = value;
+      else if (name === 'family_name') update.lastName = value;
+      else if (name === 'name' || name === 'preferred_username' || name === 'phone_number') attrs[name] = [value];
+      else if (name.startsWith('custom:')) attrs[name.slice(7)] = [value];
+      else if (name === 'email_verified') update.emailVerified = value === true || value === 'true';
+      else throw Object.assign(new Error('unsupported attribute'), { code: 'invalid-parameter' });
+    }
+    if (Object.hasOwn(incoming, 'email') && !Object.hasOwn(incoming, 'email_verified')) {
+      update.emailVerified = false;
+    }
+    update.attributes = attrs;
+    const response = await adminRequest(`/users/${encodeURIComponent(found.id)}`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: text(update),
+    });
+    if (response.status >= 300) throw new Error('user');
+    send(res, 200, {});
+  }
+
+  async function adminLinkProvider(data, res) {
+    const provider = data.SourceUser?.ProviderName;
+    // Own keys only: a provider name such as "constructor" must not find Object.prototype members.
+    const alias = typeof provider === 'string' && Object.hasOwn(idpHints, provider) ? idpHints[provider] : undefined;
+    if (!alias) throw Object.assign(new Error('provider'), { code: 'invalid-parameter' });
+    const destination = data.DestinationUser?.ProviderAttributeValue;
+    const lookup = await adminRequest(`/users?username=${encodeURIComponent(destination)}&exact=true`);
+    if (lookup.status !== 200) throw new Error('user');
+    const found = parseJson(lookup.body).find((user) => user.username === destination);
+    if (!found) throw Object.assign(new Error('no such user'), { code: 'not-found' });
+    const response = await adminRequest(`/users/${encodeURIComponent(found.id)}/federated-identity/${encodeURIComponent(alias)}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: text({
+        identityProvider: alias,
+        userId: data.SourceUser?.ProviderAttributeValue,
+        userName: destination,
+      }),
+    });
+    if (response.status >= 300) throw new Error('link');
+    send(res, 200, {});
+  }
+
   async function listUsers(data, res) {
-    const response = await adminRequest('/users');
+    const filter = parseAttributeFilter(data.Filter);
+    const limit = Math.min(Math.max(Number(data.Limit || 60), 1), 60);
+    const page = data.PaginationToken ? decodePaginationToken(data.PaginationToken) : { first: 0, max: limit };
+    const first = page.first;
+    const max = page.max;
+    const params = new URLSearchParams({ first: String(first), max: String(max + 1) });
+    if (filter && ['username', 'email'].includes(filter.attribute)) {
+      params.set(filter.attribute, filter.value);
+      if (filter.operator === '=') params.set('exact', 'true');
+    }
+    const response = await adminRequest(`/users?${params}`);
     if (response.status !== 200) throw new Error('users');
-    const filter = data.Filter;
-    const users = parseJson(response.body)
-      .filter((user) => !filter || !filter.includes('username')
-        || filter.split('=')[1]?.replaceAll('"', '') === user.username)
-      .map((user) => ({
-        Username: user.username,
-        Enabled: user.enabled !== false,
-        UserStatus: user.enabled === false ? 'DISABLED' : 'CONFIRMED',
-        Attributes: [
-          { Name: 'sub', Value: user.id || user.sub },
-          ...(user.email ? [{ Name: 'email', Value: user.email }] : []),
-        ],
-      }));
-    send(res, 200, { Users: users });
+    const found = parseJson(response.body).filter((user) => {
+      if (!filter) return true;
+      // Keycloak's username/email search matches anywhere in the value; exact matches are already exact, but a
+      // Cognito prefix filter (^=) must be checked again here.
+      if (['username', 'email'].includes(filter.attribute) && filter.operator === '=') return true;
+      const value = filter.attribute === 'username' ? user.username : filter.attribute === 'email' ? user.email
+        : filter.attribute === 'sub' ? user.id : filter.attribute === 'cognito:user_status'
+        ? (user.enabled === false ? 'DISABLED' : 'CONFIRMED')
+        : filter.attribute === 'name' ? user.attributes?.name?.[0]
+          : filter.attribute === 'given_name' ? user.firstName
+            : filter.attribute === 'family_name' ? user.lastName
+              : filter.attribute === 'preferred_username' ? user.attributes?.preferred_username?.[0]
+                : user.attributes?.[filter.attribute]?.[0];
+      return filter.operator === '=' ? value === filter.value : String(value || '').startsWith(filter.value);
+    });
+    const more = found.length > limit;
+    const users = found.slice(0, limit).map(cognitoUser);
+    send(res, 200, {
+      Users: users,
+      ...(more ? { PaginationToken: paginationToken(first + limit, limit) } : {}),
+    });
   }
 
   async function jsonOperation(req, res, body) {
     const target = req.headers['x-amz-target'] || '';
     const operation = target.split('.').pop();
     const data = parseJson(body);
-    const adminOperations = new Set(['AdminGetUser', 'AdminCreateUser', 'ListUsers']);
+    const adminOperations = new Set([
+      'AdminGetUser', 'AdminCreateUser', 'AdminUpdateUserAttributes',
+      'AdminLinkProviderForUser', 'ListUsers', 'ListIdentityProviders',
+    ]);
     try {
       if (adminOperations.has(operation)) requireSignature(req, body);
       if (operation === 'InitiateAuth' || operation === 'GetTokensFromRefreshToken') {
         if (operation === 'InitiateAuth'
           && !['REFRESH_TOKEN_AUTH', 'REFRESH_TOKEN'].includes(data.AuthFlow)) {
-          sendError(res, 'NotAuthorizedException', 'sign in through Keycloak');
+          sendError(res, 'NotAuthorizedException', passwordMessage(config));
           return;
         }
         const refresh = operation === 'InitiateAuth'
@@ -513,18 +670,29 @@ export function createKeyclognito(config) {
         await listUsers(data, res);
         return;
       }
-      if (operation === 'ListIdentityProviders') {
-        send(res, 200, { Providers: [] });
+      if (operation === 'AdminUpdateUserAttributes') {
+        await adminUpdateUserAttributes(data, res);
         return;
       }
-      const refused = [
-        'RespondToAuthChallenge',
-        'AssociateSoftwareToken',
-        'VerifySoftwareToken',
-        'SetUserMFAPreference',
-      ];
-      if (refused.includes(operation)) {
-        sendError(res, 'NotAuthorizedException', 'sign in through Keycloak');
+      if (operation === 'AdminLinkProviderForUser') {
+        await adminLinkProvider(data, res);
+        return;
+      }
+      if (operation === 'ListIdentityProviders') {
+        send(res, 200, {
+          Providers: Object.keys(idpHints).map((ProviderName) => ({
+            ProviderName,
+            ProviderType: 'OIDC',
+            LastModifiedDate: new Date(0).toISOString(),
+            CreationDate: new Date(0).toISOString(),
+          })),
+        });
+        return;
+      }
+      if (PASSWORD_OPERATIONS.has(operation)
+        || (operation === 'InitiateAuth'
+          && !['REFRESH_TOKEN_AUTH', 'REFRESH_TOKEN'].includes(data.AuthFlow))) {
+        sendError(res, 'NotAuthorizedException', passwordMessage(config));
         return;
       }
       sendError(res, 'UnsupportedOperationException', `Unsupported operation: ${operation}`);
@@ -535,6 +703,9 @@ export function createKeyclognito(config) {
       }
       if (error.code === 'unsigned') {
         sendError(res, 'MissingAuthenticationTokenException', 'Request must be signed');
+      } else if (error.code === 'invalid-filter' || error.code === 'invalid-parameter') {
+        sendError(res, 'InvalidParameterException', error.message === 'sub is immutable'
+          ? 'The sub attribute cannot be changed.' : 'Invalid parameter');
       } else if (error.message === 'refresh') {
         sendError(res, 'NotAuthorizedException', 'Invalid refresh token');
       } else {
@@ -562,6 +733,18 @@ export function createKeyclognito(config) {
       sendError(res, 'invalid_request', 'Invalid client or redirect URI');
       return;
     }
+    const requestedProvider = url.searchParams.get('identity_provider');
+    const provider = requestedProvider || fridgeProvider;
+    const hintedAlias = provider === fridgeProvider || !Object.hasOwn(idpHints, provider) ? undefined : idpHints[provider];
+    if (requestedProvider && provider !== fridgeProvider && !hintedAlias) {
+      const target = new URL(redirectUri);
+      target.searchParams.set('error', 'invalid_request');
+      target.searchParams.set('error_description', 'Unknown identity provider');
+      if (url.searchParams.has('state')) target.searchParams.set('state', url.searchParams.get('state'));
+      res.writeHead(302, { location: target.toString() });
+      res.end();
+      return;
+    }
     const state = randomUUID();
     const callback = `${issuer}/oauth2/callback`;
     const target = new URL(`${keycloakIssuer}/protocol/openid-connect/auth`);
@@ -570,6 +753,7 @@ export function createKeyclognito(config) {
     target.searchParams.set('response_type', 'code');
     target.searchParams.set('scope', url.searchParams.get('scope') || 'openid');
     target.searchParams.set('state', state);
+    if (hintedAlias) target.searchParams.set('kc_idp_hint', hintedAlias);
     const challenge = url.searchParams.get('code_challenge');
     if (challenge) target.searchParams.set('code_challenge', challenge);
     codeStore.set(`state:${state}`, {

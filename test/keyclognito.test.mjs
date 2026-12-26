@@ -229,7 +229,7 @@ test('JSON protocol refuses password, SRP and MFA operations', async () => {
     const result = await jsonRequest(app, operation, value);
     assert.equal(result.statusCode, 400);
     assert.equal(body(result).__type, 'NotAuthorizedException');
-    assert.match(body(result).message, /sign in through Keycloak/);
+    assert.equal(body(result).message, 'This app signs in with Fridge. Use Continue with Fridge.');
   }
   app.close();
 });
@@ -351,9 +351,145 @@ test('AdminGetUser finds the user by Keycloak username, and says UserNotFoundExc
   const found = await ask('ada');
   assert.equal(found.statusCode, 200);
   assert.equal(body(found).Username, 'ada');
-  assert.deepEqual(body(found).UserAttributes, [{ Name: 'sub', Value: 'u1' }, { Name: 'email', Value: 'ada@example.test' }]);
+  assert.deepEqual(body(found).UserAttributes, [
+    { Name: 'sub', Value: 'u1' },
+    { Name: 'email', Value: 'ada@example.test' },
+    { Name: 'email_verified', Value: 'true' },
+    { Name: 'given_name', Value: 'Ada' },
+    { Name: 'family_name', Value: 'Lovelace' },
+  ]);
   const missing = await ask('nobody');
   assert.equal(missing.statusCode, 400);
   assert.equal(body(missing).__type, 'UserNotFoundException');
   app.close();
+});
+
+test('all password-family operations refuse without exposing request passwords', async () => {
+  const logs = [];
+  const app = createKeyclognito(setup({ logger: { error(message) { logs.push(message); } } }));
+  const operations = [
+    ['SignUp', { Password: 'super-secret-password' }],
+    ['ConfirmSignUp', { ConfirmationCode: 'super-secret-password' }],
+    ['ResendConfirmationCode', { Username: 'super-secret-password' }],
+    ['ForgotPassword', { Username: 'super-secret-password' }],
+    ['ConfirmForgotPassword', { Password: 'super-secret-password' }],
+    ['InitiateAuth', { AuthFlow: 'USER_PASSWORD_AUTH', AuthParameters: { PASSWORD: 'super-secret-password' } }],
+    ['InitiateAuth', { AuthFlow: 'USER_SRP_AUTH', AuthParameters: { SRP_A: 'super-secret-password' } }],
+    ['RespondToAuthChallenge', { ChallengeResponses: { PASSWORD: 'super-secret-password' } }],
+    ['AssociateSoftwareToken', { Session: 'super-secret-password' }],
+    ['VerifySoftwareToken', { UserCode: 'super-secret-password' }],
+    ['SetUserMFAPreference', { SMSMfaSettings: { Code: 'super-secret-password' } }],
+    ['AdminSetUserPassword', { Password: 'super-secret-password' }],
+    ['ChangePassword', { PreviousPassword: 'super-secret-password', ProposedPassword: 'super-secret-password' }],
+  ];
+  for (const [operation, value] of operations) {
+    const result = await jsonRequest(app, operation, value);
+    assert.equal(result.statusCode, 400, operation);
+    assert.deepEqual(body(result), {
+      __type: 'NotAuthorizedException',
+      message: 'This app signs in with Fridge. Use Continue with Fridge.',
+    });
+    assert.equal(result.body.includes('super-secret-password'), false);
+  }
+  assert.equal(logs.join('\n').includes('super-secret-password'), false);
+  app.close();
+});
+
+test('hosted UI routes Fridge, broker hints and unknown providers safely', async () => {
+  const app = createKeyclognito(setup({ idpHints: { Google: 'google' } }));
+  const base = 'client_id=app&redirect_uri=http%3A%2F%2Fapp.test%2Fcb&state=keep';
+  const fridge = await request(app, 'GET', `/oauth2/authorize?${base}&identity_provider=Fridge`);
+  assert.equal(new URL(fridge.headers.location).searchParams.has('kc_idp_hint'), false);
+  const hinted = await request(app, 'GET', `/oauth2/authorize?${base}&identity_provider=Google`);
+  assert.equal(new URL(hinted.headers.location).searchParams.get('kc_idp_hint'), 'google');
+  const unknown = await request(app, 'GET', `/oauth2/authorize?${base}&identity_provider=Unknown`);
+  const error = new URL(unknown.headers.location);
+  assert.equal(error.origin, 'http://app.test');
+  assert.equal(error.searchParams.get('error'), 'invalid_request');
+  assert.equal(error.searchParams.get('state'), 'keep');
+  assert.equal((await request(app, 'GET', '/oauth2/authorize?client_id=app&redirect_uri=http%3A%2F%2Fevil.test%2Fcb&identity_provider=Unknown')).statusCode, 400);
+  for (const builtin of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+    const odd = await request(app, 'GET', `/oauth2/authorize?${base}&identity_provider=${builtin}`);
+    const target = new URL(odd.headers.location);
+    assert.equal(target.origin, 'http://app.test', `${builtin} must be an unknown provider`);
+    assert.equal(target.searchParams.get('error'), 'invalid_request');
+  }
+  app.close();
+});
+
+test('admin updates attributes, links providers and rejects immutable or unknown values', async () => {
+  const app = createKeyclognito(setup({ idpHints: { Google: 'google' } }));
+  const call = async (operation, value) => {
+    const requestBody = JSON.stringify(value);
+    return request(app, 'POST', '/', requestBody, {
+      ...signRequest({ body: requestBody }),
+      'content-type': 'application/x-amz-json-1.1',
+      'x-amz-target': `AWSCognitoIdentityProviderService.${operation}`,
+    });
+  };
+  assert.equal((await call('AdminUpdateUserAttributes', {
+    Username: 'ada', UserAttributes: [
+      { Name: 'email', Value: 'new@example.test' },
+      { Name: 'given_name', Value: 'Augusta' },
+      { Name: 'family_name', Value: 'King' },
+      { Name: 'name', Value: 'Augusta Ada King' },
+      { Name: 'preferred_username', Value: 'augusta' },
+      { Name: 'phone_number', Value: '+15550000002' },
+      { Name: 'custom:role', Value: 'admin' },
+    ],
+  })).statusCode, 200);
+  assert.equal(users.get('u1').emailVerified, false);
+  assert.equal(users.get('u1').firstName, 'Augusta');
+  assert.equal(users.get('u1').attributes.role[0], 'admin');
+  assert.equal((await call('AdminUpdateUserAttributes', { Username: 'ada', UserAttributes: [{ Name: 'sub', Value: 'other' }] })).statusCode, 400);
+  assert.equal((await call('AdminLinkProviderForUser', {
+    DestinationUser: { ProviderName: 'Cognito', ProviderAttributeValue: 'ada' },
+    SourceUser: { ProviderName: 'Google', ProviderAttributeName: 'Cognito_Subject', ProviderAttributeValue: 'google-1' },
+  })).statusCode, 200);
+  const unknown = await call('AdminLinkProviderForUser', {
+    DestinationUser: { ProviderAttributeValue: 'ada' }, SourceUser: { ProviderName: 'Unknown', ProviderAttributeValue: 'x' },
+  });
+  assert.equal(body(unknown).__type, 'InvalidParameterException');
+  app.close();
+  Object.assign(users.get('u1'), {
+    email: 'ada@example.test', emailVerified: true, firstName: 'Ada', lastName: 'Lovelace',
+    attributes: { name: ['Ada Lovelace'], preferred_username: ['ada'], phone_number: ['+15550000001'] },
+  });
+});
+
+test('ListUsers parses filters, uses limits and returns MACed pagination', async () => {
+  const extra = { id: 'u2', username: 'alan', email: 'alan@example.test', emailVerified: false, enabled: true, groups: [], attributes: {} };
+  users.set('u2', extra);
+  try {
+    const app = createKeyclognito(setup());
+    const call = async (value) => {
+      const requestBody = JSON.stringify({ UserPoolId: 'local_pool', ...value });
+      return request(app, 'POST', '/', requestBody, {
+        ...signRequest({ body: requestBody }), 'content-type': 'application/x-amz-json-1.1',
+        'x-amz-target': 'AWSCognitoIdentityProviderService.ListUsers',
+      });
+    };
+    const exact = await call({ Filter: 'email = "ada@example.test"', Limit: 60 });
+    assert.deepEqual(body(exact).Users.map((user) => user.Username), ['ada']);
+    const prefix = await call({ Filter: 'username ^= "a"', Limit: 1 });
+    assert.equal(body(prefix).Users.length, 1);
+    assert.ok(body(prefix).PaginationToken);
+    const page = await call({ Limit: 1, PaginationToken: body(prefix).PaginationToken });
+    assert.equal(body(page).Users.length, 1);
+    assert.notEqual(body(page).Users[0].Username, body(prefix).Users[0].Username);
+    const escaped = await call({ Filter: 'email = "ada\\"x"' });
+    assert.equal(escaped.statusCode, 200);
+    // Keycloak's search matches anywhere in the value; a Cognito prefix filter must not return "lada" for "ad".
+    users.set('u3', { id: 'u3', username: 'lada', email: 'lada@example.test', emailVerified: true, enabled: true, groups: [], attributes: {} });
+    const emailPrefix = await call({ Filter: 'email ^= "ad"', Limit: 60 });
+    assert.deepEqual(body(emailPrefix).Users.map((user) => user.Username), ['ada']);
+    const namePrefix = await call({ Filter: 'username ^= "la"', Limit: 60 });
+    assert.deepEqual(body(namePrefix).Users.map((user) => user.Username), ['lada']);
+    users.delete('u3');
+    const malformed = await call({ Filter: 'email == "x"' });
+    assert.equal(body(malformed).__type, 'InvalidParameterException');
+    app.close();
+  } finally {
+    users.delete('u2');
+  }
 });

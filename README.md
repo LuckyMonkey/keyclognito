@@ -7,7 +7,7 @@ changes. Their ID tokens, refresh tokens, JWKS and the `cognito-idp` calls they 
 - One small service. Point the app's Cognito endpoint and issuer at it.
 - Keycloak stays the identity provider. Passwords and MFA happen on Keycloak's own pages and never reach the app.
 
-> Status: 0.1 in development. Not affiliated with Amazon Web Services or the Keycloak project. "Cognito" names the
+> Status: 0.2 in development. Not affiliated with Amazon Web Services or the Keycloak project. "Cognito" names the
 > API shape it is compatible with.
 
 ## Why
@@ -33,16 +33,28 @@ There are two ways to establish who the user is:
   Keycloak) passes identity headers. They are trusted **only** together with a shared proxy secret header, which is
   compared in constant time. Without the secret, headers are ignored.
 
-## Supported Cognito surface (0.1)
+## Supported Cognito surface (0.2)
 
 | Cognito | Keyclognito |
 |---|---|
 | `/.well-known/jwks.json`, `/.well-known/openid-configuration` | served from the configured issuer |
-| Hosted UI `/oauth2/authorize`, `/oauth2/token` (authorization_code with PKCE, refresh_token), `/oauth2/userInfo`, `/logout` | via Keycloak's login |
+| Hosted UI `/oauth2/authorize`, `/oauth2/token` (authorization_code with PKCE, refresh_token), `/oauth2/userInfo`, `/logout` | via Keycloak's login; `Fridge` is the local provider and configured broker hints use Keycloak's `kc_idp_hint` |
 | `InitiateAuth` (REFRESH_TOKEN_AUTH / REFRESH_TOKEN), `GetTokensFromRefreshToken`, `RevokeToken`, `GetUser`, `GlobalSignOut` | yes |
-| `AdminGetUser`, `AdminCreateUser`, `ListUsers` (simple `Filter`), `ListIdentityProviders` | yes, through Keycloak's admin REST API, SigV4-authenticated |
-| `InitiateAuth` USER_PASSWORD_AUTH / USER_SRP_AUTH, `RespondToAuthChallenge`, MFA calls | refused with `NotAuthorizedException: sign in through Keycloak` (by design) |
+| `AdminGetUser`, `AdminCreateUser`, `AdminUpdateUserAttributes`, `AdminLinkProviderForUser`, `ListUsers`, `ListIdentityProviders` | yes, through Keycloak's admin REST API, SigV4-authenticated; `ListUsers` supports Cognito equality/prefix filters and MACed pagination |
+| `SignUp`, `ConfirmSignUp`, `ResendConfirmationCode`, `ForgotPassword`, `ConfirmForgotPassword`, password `InitiateAuth`, `RespondToAuthChallenge`, `AssociateSoftwareToken`, `VerifySoftwareToken`, `SetUserMFAPreference`, `AdminSetUserPassword`, `ChangePassword` | refused individually with `NotAuthorizedException` and `KCG_PASSWORD_MESSAGE` (by design) |
 | anything else | `UnsupportedOperationException` naming the operation |
+
+### Continue with Fridge in Matt's apps
+
+Keyclognito treats `Fridge` as the Cognito identity-provider name for the normal Keycloak login. In the app's
+CognitoStack configuration, include the desired configured providers in the pool client's provider list and include
+`"Fridge"` as the Keyclognito provider name exposed to the client. The app's existing hosted-UI helper then adds
+`identity_provider=Fridge`, just as it adds `identity_provider=Google` for Google. This is configuration only: no
+screen edit is needed. Set `KCG_FRIDGE_PROVIDER` only when an app uses a different display/provider name.
+
+For brokered providers, configure their Cognito names in the CognitoStack provider list and set, for example,
+`KCG_IDP_HINTS='{"Google":"google"}'`. Keyclognito passes the mapped alias to Keycloak as `kc_idp_hint`; unknown
+provider names are rejected at the validated callback URI and never become an open redirect.
 
 Token claims match Cognito's:
 - **ID tokens:** `sub`, `iss`, `aud`, `token_use: "id"`, `auth_time`, `iat`, `exp`, `jti`, `origin_jti`,
@@ -64,6 +76,9 @@ Token claims match Cognito's:
 | `KCG_KEYCLOAK_CLIENT_ID`, `KCG_KEYCLOAK_CLIENT_SECRET_FILE` | Keycloak client for the login redirect and code exchange. |
 | `KCG_KEYCLOAK_ADMIN_CLIENT_ID`, `KCG_KEYCLOAK_ADMIN_SECRET_FILE` | Service account for admin calls (needs view-users/manage-users; on Keycloak 26+ also the `kc-admin-api` audience scope). |
 | `KCG_AWS_CREDENTIALS_FILE` | `ACCESS_KEY_ID:SECRET` lines. Admin calls must carry a valid SigV4 signature from one of them. |
+| `KCG_FRIDGE_PROVIDER` | Cognito `identity_provider` name for the normal Keycloak login (default `Fridge`). |
+| `KCG_IDP_HINTS` | JSON object mapping Cognito provider names to Keycloak broker aliases, for example `{"Google":"google"}`. |
+| `KCG_PASSWORD_MESSAGE` | Message returned by every refused password/MFA-family operation (default `This app signs in with Fridge. Use Continue with Fridge.`). |
 | `KCG_PROXY_SECRET_FILE`, `KCG_PROXY_HEADERS` | Proxy mode only: the shared secret, and header names `id,user,email,groups`. |
 | `KCG_REGION` | Region in tokens and SigV4 scope (default `us-east-1`). |
 | `KCG_ID_TOKEN_TTL`, `KCG_REFRESH_TTL` | Seconds (defaults 3600 and 2592000). |
