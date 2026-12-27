@@ -391,7 +391,9 @@ export function createKeyclognito(config) {
   async function adminRequest(path, options = {}) {
     const token = await getAdminToken();
     const realm = config.keycloakRealm || keycloakIssuer.split('/').pop();
-    return keycloak(`/admin/realms/${encodeURIComponent(realm)}${path}`, {
+    // The admin REST API lives at the server root (/admin/realms/<realm>), not under the realm issuer.
+    const server = keycloakIssuer.replace(/\/realms\/[^/]+$/, '');
+    return request(`${server}/admin/realms/${encodeURIComponent(realm)}${path}`, {
       ...options,
       headers: { ...(options.headers || {}), authorization: `Bearer ${token}` },
     });

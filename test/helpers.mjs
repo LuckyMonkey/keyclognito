@@ -105,6 +105,11 @@ export async function startKeycloak() {
       }
       return;
     }
+    // Like Keycloak: the admin REST API is only at the server root.
+    if (url.pathname.includes('/admin/') && !url.pathname.startsWith('/admin/realms/')) {
+      response(res, 404, { error: 'not found' });
+      return;
+    }
     const federation = url.pathname.match(/\/users\/([^/]+)\/federated-identity\/([^/]+)$/);
     if (federation && req.method === 'POST') {
       const user = users.get(federation[1]);
