@@ -7,6 +7,7 @@ import {
   closeKeycloak,
   jsonRequest,
   jwt,
+  kcSeen,
   keycloakPublic,
   request,
   setup,
@@ -175,6 +176,23 @@ test('hosted token enforces PKCE and consumes authorization codes once', async (
   }).toString();
   assert.equal((await request(app, 'POST', '/oauth2/token', form)).statusCode, 200);
   assert.equal((await request(app, 'POST', '/oauth2/token', form)).statusCode, 400);
+  app.close();
+});
+
+test('Keycloak gets Keyclognito\'s own S256 PKCE, never the app\'s challenge', async () => {
+  const app = createKeyclognito(setup());
+  const challenge = createHash('sha256').update('app-verifier').digest('base64url');
+  const authorized = await request(app, 'GET',
+    `/oauth2/authorize?client_id=app&redirect_uri=http%3A%2F%2Fapp.test%2Fcb&code_challenge=${challenge}&code_challenge_method=S256`);
+  const keycloak = new URL(authorized.headers.location);
+  assert.notEqual(keycloak.searchParams.get('code_challenge'), challenge);
+  assert.equal(keycloak.searchParams.get('code_challenge_method'), 'S256');
+  const before = kcSeen.length;
+  const login = await fetch(keycloak, { redirect: 'manual' });
+  const back = new URL(login.headers.get('location'));
+  const callback = await request(app, 'GET', `/oauth2/callback?${back.searchParams.toString()}`);
+  assert.equal(callback.statusCode, 302);
+  assert.deepEqual(kcSeen.slice(before), [{ method: 'S256', verified: true }]);
   app.close();
 });
 

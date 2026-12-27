@@ -3,6 +3,7 @@ import {
   createHmac,
   createPrivateKey,
   createPublicKey,
+  randomBytes,
   randomUUID,
   sign,
   timingSafeEqual,
@@ -761,13 +762,18 @@ export function createKeyclognito(config) {
     target.searchParams.set('scope', url.searchParams.get('scope') || 'openid');
     target.searchParams.set('state', state);
     if (hintedAlias) target.searchParams.set('kc_idp_hint', hintedAlias);
+    // The app's PKCE challenge stays here (checked when the app redeems its code); Keyclognito runs its own S256
+    // PKCE with Keycloak, so Keycloak never sees a challenge whose verifier it would not get.
     const challenge = url.searchParams.get('code_challenge');
-    if (challenge) target.searchParams.set('code_challenge', challenge);
+    const keycloakVerifier = b64(randomBytes(32));
+    target.searchParams.set('code_challenge', b64(createHash('sha256').update(keycloakVerifier).digest()));
+    target.searchParams.set('code_challenge_method', 'S256');
     codeStore.set(`state:${state}`, {
       clientId,
       redirectUri,
       appState: url.searchParams.get('state'),
       challenge,
+      keycloakVerifier,
       exp: Date.now() + 60000,
     });
     res.writeHead(302, { location: target.toString() });
@@ -791,6 +797,7 @@ export function createKeyclognito(config) {
         client_id: config.keycloakClientId,
         client_secret: config.keycloakClientSecret,
         redirect_uri: `${hostedUi}/oauth2/callback`,
+        code_verifier: pending.keycloakVerifier,
       }).toString(),
     });
     if (response.status >= 300) {

@@ -63,6 +63,9 @@ function response(res, status, value) {
   res.end(JSON.stringify(value));
 }
 
+const kcChallenges = new Map();
+export const kcSeen = [];
+
 export async function startKeycloak() {
   const publicJwk = keycloakPublic.export({ format: 'jwk' });
   kcServer = http.createServer(async (req, res) => {
@@ -72,6 +75,10 @@ export async function startKeycloak() {
       return;
     }
     if (url.pathname.endsWith('/auth')) {
+      // Like Keycloak: a code issued with a PKCE challenge only redeems with its verifier (S256, or plain by default).
+      kcChallenges.set('kc-code', url.searchParams.get('code_challenge')
+        ? { challenge: url.searchParams.get('code_challenge'), method: url.searchParams.get('code_challenge_method') || 'plain' }
+        : null);
       const target = new URL(url.searchParams.get('redirect_uri'));
       target.searchParams.set('code', 'kc-code');
       target.searchParams.set('state', url.searchParams.get('state'));
@@ -80,7 +87,18 @@ export async function startKeycloak() {
       return;
     }
     if (url.pathname.endsWith('/token')) {
-      if (url.searchParams.get('grant_type') === 'client_credentials') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const form = new URLSearchParams(Buffer.concat(chunks).toString());
+      const pkce = form.get('code') ? kcChallenges.get(form.get('code')) : null;
+      if (form.get('code')) kcChallenges.delete(form.get('code'));
+      if (pkce) {
+        const verifier = form.get('code_verifier') || '';
+        const expected = pkce.method === 'S256' ? createHash('sha256').update(verifier).digest('base64url') : verifier;
+        kcSeen.push({ method: pkce.method, verified: !!verifier && expected === pkce.challenge });
+        if (!verifier || expected !== pkce.challenge) { response(res, 400, { error: 'invalid_grant', error_description: 'PKCE verification failed' }); return; }
+      }
+      if (url.searchParams.get('grant_type') === 'client_credentials' || form.get('grant_type') === 'client_credentials') {
         response(res, 200, { access_token: 'admin-token' });
       } else {
         response(res, 200, { id_token: jwt(claims()) });
