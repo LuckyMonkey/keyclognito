@@ -168,6 +168,13 @@ export function createKeyclognito(config) {
     : createPrivateKey(config.signingKey);
   const jwk = publicJwk(privateKey);
   const issuer = String(config.issuer).replace(/\/$/, '');
+  // Browser-facing hosted UI (authorize, callback, logout) may live at a different URL than the issuer: a
+  // Cognito-style issuer such as https://cognito-idp.<region>.amazonaws.com/<pool> is only reachable by the app's
+  // servers, while browsers come in through the app's public sign-in URL. Unset, both are the issuer.
+  const hostedUi = String(config.hostedUiUrl || issuer).replace(/\/$/, '');
+  // Requests may arrive under either base's path (Cognito serves JWKS at /<pool>/.well-known/jwks.json).
+  const basePaths = [...new Set([issuer, hostedUi].map((u) => new URL(u).pathname.replace(/\/+$/, '')).filter(Boolean))]
+    .sort((a, b) => b.length - a.length);
   const keycloakIssuer = String(config.keycloakIssuer || '').replace(/\/$/, '');
   const clients = new Set(config.clientIds || config.clientIDs || []);
   const redirects = new Set(config.redirectUris || []);
@@ -746,7 +753,7 @@ export function createKeyclognito(config) {
       return;
     }
     const state = randomUUID();
-    const callback = `${issuer}/oauth2/callback`;
+    const callback = `${hostedUi}/oauth2/callback`;
     const target = new URL(`${keycloakIssuer}/protocol/openid-connect/auth`);
     target.searchParams.set('client_id', config.keycloakClientId);
     target.searchParams.set('redirect_uri', callback);
@@ -783,7 +790,7 @@ export function createKeyclognito(config) {
         code: url.searchParams.get('code'),
         client_id: config.keycloakClientId,
         client_secret: config.keycloakClientSecret,
-        redirect_uri: `${issuer}/oauth2/callback`,
+        redirect_uri: `${hostedUi}/oauth2/callback`,
       }).toString(),
     });
     if (response.status >= 300) {
@@ -829,7 +836,10 @@ export function createKeyclognito(config) {
   async function handler(req, res) {
     try {
       const url = new URL(req.url || '/', issuer);
-      const path = url.pathname;
+      let path = url.pathname;
+      for (const base of basePaths) {
+        if (path === base || path.startsWith(`${base}/`)) { path = path.slice(base.length) || '/'; break; }
+      }
       if (req.method === 'GET' && path === '/.well-known/jwks.json') {
         send(res, 200, { keys: [jwk] });
         return;
@@ -837,9 +847,9 @@ export function createKeyclognito(config) {
       if (req.method === 'GET' && path === '/.well-known/openid-configuration') {
         send(res, 200, {
           issuer,
-          authorization_endpoint: `${issuer}/oauth2/authorize`,
-          token_endpoint: `${issuer}/oauth2/token`,
-          userinfo_endpoint: `${issuer}/oauth2/userInfo`,
+          authorization_endpoint: `${hostedUi}/oauth2/authorize`,
+          token_endpoint: `${hostedUi}/oauth2/token`,
+          userinfo_endpoint: `${hostedUi}/oauth2/userInfo`,
           jwks_uri: `${issuer}/.well-known/jwks.json`,
         });
         return;
@@ -874,7 +884,7 @@ export function createKeyclognito(config) {
         return;
       }
       if (path === '/logout') {
-        res.writeHead(302, { location: url.searchParams.get('logout_uri') || issuer });
+        res.writeHead(302, { location: url.searchParams.get('logout_uri') || hostedUi });
         res.end();
         return;
       }

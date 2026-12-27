@@ -493,3 +493,21 @@ test('ListUsers parses filters, uses limits and returns MACed pagination', async
     users.delete('u2');
   }
 });
+
+test('a Cognito-style issuer with a path serves JWKS under the pool, and the hosted UI uses its own public URL', async () => {
+  const app = createKeyclognito(setup({ issuer: 'https://cognito-idp.us-east-1.amazonaws.com/us-east-1_Pool', hostedUiUrl: 'https://signin.example.test' }));
+  const pooled = await request(app, 'GET', '/us-east-1_Pool/.well-known/jwks.json');
+  assert.equal(pooled.statusCode, 200);
+  assert.equal(JSON.parse(pooled.body).keys.length, 1);
+  const config = JSON.parse((await request(app, 'GET', '/us-east-1_Pool/.well-known/openid-configuration')).body);
+  assert.equal(config.issuer, 'https://cognito-idp.us-east-1.amazonaws.com/us-east-1_Pool');
+  assert.equal(config.jwks_uri, 'https://cognito-idp.us-east-1.amazonaws.com/us-east-1_Pool/.well-known/jwks.json');
+  assert.equal(config.authorization_endpoint, 'https://signin.example.test/oauth2/authorize');
+  const authorize = await request(app, 'GET', '/oauth2/authorize?client_id=app&redirect_uri=http%3A%2F%2Fapp.test%2Fcb&state=s1');
+  assert.equal(authorize.statusCode, 302);
+  assert.equal(new URL(authorize.headers.location).searchParams.get('redirect_uri'), 'https://signin.example.test/oauth2/callback');
+  const logout = await request(app, 'GET', '/logout');
+  assert.equal(logout.headers.location, 'https://signin.example.test');
+  assert.equal((await request(app, 'GET', '/other/.well-known/jwks.json')).statusCode !== 200, true);
+  app.close();
+});

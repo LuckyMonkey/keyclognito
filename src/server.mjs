@@ -55,6 +55,7 @@ function jsonSetting(name, fallback) {
 const trust = process.env.KCG_TRUST || 'oidc';
 const config = {
   issuer: required('KCG_ISSUER'),
+  hostedUiUrl: process.env.KCG_HOSTED_UI_URL || undefined,
   userPoolId: required('KCG_USER_POOL_ID'),
   clientIds: listSetting('KCG_CLIENT_IDS'),
   redirectUris: listSetting('KCG_REDIRECT_URIS'),
