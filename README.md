@@ -66,7 +66,8 @@ Token claims match Cognito's:
 
 | Variable | Meaning |
 |---|---|
-| `KCG_ISSUER` | Public issuer URL that tokens claim. JWKS is served at `KCG_ISSUER/.well-known/jwks.json`. |
+| `KCG_ISSUER` | Public issuer URL that tokens claim. JWKS is served at `KCG_ISSUER/.well-known/jwks.json` (also under the issuer's path, as Cognito does). |
+| `KCG_HOSTED_UI_URL` | Optional browser-facing base for the hosted UI (authorize, callback, logout) when browsers cannot reach the issuer URL. Defaults to `KCG_ISSUER`. |
 | `KCG_USER_POOL_ID`, `KCG_CLIENT_IDS` | Pool id reported to the app; allowed app client ids (comma-separated). |
 | `KCG_REDIRECT_URIS` | Allowed redirect URIs for the hosted-UI flow (exact match). |
 | `KCG_SIGNING_KEY_FILE` | RSA private key (PEM, 2048 bits or more). Never logged. |
