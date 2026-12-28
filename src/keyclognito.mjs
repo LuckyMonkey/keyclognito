@@ -9,6 +9,7 @@ import {
   timingSafeEqual,
   verify,
 } from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { verifySigV4 } from './sigv4.mjs';
@@ -52,7 +53,8 @@ function request(url, options = {}) {
         body: Buffer.concat(chunks),
       }));
     });
-    req.setTimeout(KC_TIMEOUT, () => req.destroy(new Error('timeout')));
+    const timer = setTimeout(() => req.destroy(new Error('timeout')), options.timeout || KC_TIMEOUT);
+    req.on('close', () => clearTimeout(timer));
     req.on('error', reject);
     if (options.body) req.write(options.body);
     req.end();
@@ -192,7 +194,66 @@ export function createKeyclognito(config) {
     : Buffer.from(config.proxySecret || '');
   const codeStore = new Map();
   const refreshStore = new Map();
-  const revoked = new Map();
+  const stateFile = config.stateFile;
+  let saved = {};
+  if (stateFile) {
+    try { saved = JSON.parse(fs.readFileSync(stateFile, 'utf8')); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  const revoked = new Map(saved.revoked || []);
+  for (const [id, user] of saved.refresh || []) if (user.exp > clock()) refreshStore.set(id, user);
+  const confirmed = new Set(saved.confirmed || []);
+  let callbackLock = Promise.resolve();
+  function saveState() {
+    if (!stateFile) return;
+    const temp = `${stateFile}.${process.pid}.${randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(temp, text({ revoked: [...revoked], refresh: [...refreshStore], confirmed: [...confirmed] }), { mode: 0o600 });
+      fs.renameSync(temp, stateFile);
+    } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
+  }
+  const triggers = config.triggers || {};
+  const supportedTriggers = new Set(['PreSignUp', 'PostConfirmation', 'PreTokenGeneration', 'PostAuthentication']);
+  const unsupported = Object.keys(triggers).filter((name) => !supportedTriggers.has(name));
+  if (unsupported.length) (config.logger || console).error(`Configured triggers not run: ${unsupported.join(', ')}`);
+
+  function attributes(user) {
+    return { ...(user.attributes || {}), sub: user.sub, email: user.email, email_verified: String(Boolean(user.email_verified)) };
+  }
+  async function trigger(name, source, user, clientId, requestData, responseData = {}) {
+    const setting = triggers[name];
+    if (!setting) return responseData;
+    const url = typeof setting === 'string' ? setting : setting.url;
+    const version = name === 'PreTokenGeneration' && (setting.lambdaVersion || config.lambdaVersion) === 'V2_0' ? '2' : '1';
+    const event = { version, region, userPoolId: config.userPoolId, userName: user.username,
+      callerContext: { awsSdkVersion: 'aws-sdk-unknown-unknown', clientId }, triggerSource: source,
+      request: requestData, response: responseData };
+    try {
+      const result = await request(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+        body: text(event), timeout: Number(config.triggerTimeoutMs || 5000) });
+      if (result.status < 200 || result.status >= 300) {
+        const error = parseJson(result.body);
+        throw new Error(error.errorMessage || error.message || `HTTP ${result.status}`);
+      }
+      const output = JSON.parse(result.body.toString());
+      if (!output || typeof output.response !== 'object' || !output.response || Array.isArray(output.response)) throw new Error('invalid response');
+      return output.response;
+    } catch (error) {
+      throw Object.assign(new Error(`${name} failed with error ${error.message}.`), { code: 'lambda' });
+    }
+  }
+  function overrideClaims(claims, edits = {}) {
+    for (const key of edits.claimsToSuppress || []) delete claims[key];
+    Object.assign(claims, edits.claimsToAddOrOverride || {});
+  }
+  function overrideGroups(id, access, groupOverride) {
+    if (!groupOverride || !Object.hasOwn(groupOverride, 'groupsToOverride')) return;
+    const groups = groupOverride.groupsToOverride;
+    for (const claims of [id, access]) {
+      if (groups?.length) claims['cognito:groups'] = groups;
+      else delete claims['cognito:groups'];
+    }
+  }
   let jwksCache;
   let jwksAt = 0;
   let lastRefetch = 0;
@@ -315,7 +376,7 @@ export function createKeyclognito(config) {
     return verifyOidc(match[1]);
   }
 
-  function issueTokens(user, clientId, source = {}) {
+  async function issueTokens(user, clientId, source = {}) {
     const issued = clock();
     const idExpiry = issued + Number(config.idTokenTtl || 3600);
     const refreshExpiry = issued + Number(config.refreshTtl || 2592000);
@@ -345,10 +406,30 @@ export function createKeyclognito(config) {
       scope: source.scope || 'openid',
       token_use: 'access',
     };
+    if (source.triggerSource) {
+      const setting = triggers.PreTokenGeneration;
+      const v2 = setting && (setting.lambdaVersion || config.lambdaVersion) === 'V2_0';
+      const response = await trigger('PreTokenGeneration', source.triggerSource, user, clientId,
+        { userAttributes: attributes(user), groupConfiguration: { groupsToOverride: user.groups || [], iamRolesToOverride: [], preferredRole: null },
+          ...(v2 ? { scopes: accessClaims.scope.split(' ') } : {}) });
+      const details = v2 ? response.claimsAndScopeOverrideDetails : response.claimsOverrideDetails;
+      if (details) {
+        overrideClaims(idClaims, v2 ? details.idTokenGeneration : details);
+        if (v2) {
+          overrideClaims(accessClaims, details.accessTokenGeneration);
+          const edit = details.accessTokenGeneration || {};
+          let scopes = accessClaims.scope.split(' ').filter((scope) => !(edit.scopesToSuppress || []).includes(scope));
+          scopes = [...new Set([...scopes, ...(edit.scopesToAdd || [])])];
+          accessClaims.scope = scopes.join(' ');
+        }
+        overrideGroups(idClaims, accessClaims, details.groupOverrideDetails);
+      }
+    }
     const refreshId = randomUUID();
     const payload = b64(text({ v: 1, rid: refreshId, exp: refreshExpiry, clientId, user }));
     const mac = createHmac('sha256', refreshSecret).update(payload).digest('base64url');
     refreshStore.set(refreshId, { ...user, clientId, exp: refreshExpiry });
+    saveState();
     return {
       id_token: signJwt(privateKey, jwk, idClaims),
       access_token: signJwt(privateKey, jwk, accessClaims),
@@ -416,7 +497,7 @@ export function createKeyclognito(config) {
         .filter(Boolean)
         .map((group) => group.replace(/^\//, ''));
     }
-    return issueTokens(stored, clientId);
+    return issueTokens(stored, clientId, { triggerSource: 'TokenGeneration_RefreshTokens' });
   }
 
   async function readBody(req) {
@@ -435,8 +516,9 @@ export function createKeyclognito(config) {
     if (grant === 'refresh_token') {
       try {
         send(res, 200, await refreshTokens(form.get('refresh_token'), form.get('client_id')));
-      } catch {
-        sendError(res, 'NotAuthorizedException', 'Invalid refresh token');
+      } catch (error) {
+        if (error.code === 'lambda') sendError(res, 'UserLambdaValidationException', error.message);
+        else sendError(res, 'NotAuthorizedException', 'Invalid refresh token');
       }
       return;
     }
@@ -459,7 +541,8 @@ export function createKeyclognito(config) {
         return;
       }
     }
-    send(res, 200, issueTokens(item.user, item.clientId, item));
+    try { send(res, 200, await issueTokens(item.user, item.clientId, { ...item, triggerSource: 'TokenGeneration_HostedAuth' })); }
+    catch (error) { if (error.code === 'lambda') sendError(res, 'UserLambdaValidationException', error.message); else throw error; }
   }
 
   function cognitoTokens(tokens) {
@@ -645,6 +728,7 @@ export function createKeyclognito(config) {
       if (operation === 'RevokeToken') {
         const decoded = decodeRefresh(data.Token);
         revoked.set(decoded.payload.rid, decoded.payload.exp);
+        saveState();
         send(res, 200, {});
         return;
       }
@@ -653,6 +737,7 @@ export function createKeyclognito(config) {
         for (const [rid, user] of refreshStore) {
           if (user.sub === claims.sub) revoked.set(rid, user.exp);
         }
+        saveState();
         send(res, 200, {});
         return;
       }
@@ -707,6 +792,10 @@ export function createKeyclognito(config) {
       }
       sendError(res, 'UnsupportedOperationException', `Unsupported operation: ${operation}`);
     } catch (error) {
+      if (error.code === 'lambda') {
+        sendError(res, 'UserLambdaValidationException', error.message);
+        return;
+      }
       if (error.code === 'not-found') {
         sendError(res, 'UserNotFoundException', 'User does not exist.');
         return;
@@ -729,7 +818,7 @@ export function createKeyclognito(config) {
     try {
       const user = await identity(req);
       const clientId = url.searchParams.get('client_id') || req.headers['x-client-id'] || [...clients][0];
-      send(res, 200, issueTokens(user, clientId));
+      send(res, 200, await issueTokens(user, clientId));
     } catch {
       logger.error('Keycloak request failed');
       sendError(res, 'UnauthorizedException', 'Invalid token', 401);
@@ -743,7 +832,16 @@ export function createKeyclognito(config) {
       sendError(res, 'invalid_request', 'Invalid client or redirect URI');
       return;
     }
-    const requestedProvider = url.searchParams.get('identity_provider');
+    const identifier = url.searchParams.get('idp_identifier');
+    const discovery = config.idpIdentifiers || {};
+    const requestedProvider = url.searchParams.get('identity_provider') || (identifier && Object.hasOwn(discovery, identifier) ? discovery[identifier] : null);
+    if (identifier && !requestedProvider) {
+      const target = new URL(redirectUri);
+      target.searchParams.set('error', 'invalid_request');
+      target.searchParams.set('error_description', 'Unknown identity provider');
+      if (url.searchParams.has('state')) target.searchParams.set('state', url.searchParams.get('state'));
+      res.writeHead(302, { location: target.toString() }); res.end(); return;
+    }
     const provider = requestedProvider || fridgeProvider;
     const hintedAlias = provider === fridgeProvider || !Object.hasOwn(idpHints, provider) ? undefined : idpHints[provider];
     if (requestedProvider && provider !== fridgeProvider && !hintedAlias) {
@@ -776,6 +874,7 @@ export function createKeyclognito(config) {
       appState: url.searchParams.get('state'),
       challenge,
       keycloakVerifier,
+      brokered: Boolean(hintedAlias),
       exp: Date.now() + 60000,
     });
     res.writeHead(302, { location: target.toString() });
@@ -807,11 +906,43 @@ export function createKeyclognito(config) {
       return;
     }
     const keycloakToken = parseJson(response.body).id_token;
-    const claims = decodeJwt(keycloakToken).claims;
+    const claims = await verifyOidc(keycloakToken);
+    const user = userFromClaims(claims, claims.groups || claims['cognito:groups'] || []);
+    user.attributes = Object.fromEntries(Object.entries(claims).filter(([key, value]) =>
+      !['iss', 'aud', 'exp', 'iat', 'auth_time', 'groups', 'cognito:groups', 'azp'].includes(key)
+      && ['string', 'boolean', 'number'].includes(typeof value)).map(([key, value]) => [key, String(value)]));
+    const previous = callbackLock;
+    let unlock;
+    callbackLock = new Promise((resolve) => { unlock = resolve; });
+    await previous;
+    try {
+      const first = pending.brokered && !confirmed.has(user.sub);
+      if (first) {
+        const response = await trigger('PreSignUp', 'PreSignUp_ExternalProvider', user, pending.clientId,
+          { userAttributes: attributes(user), validationData: null, clientMetadata: null },
+          { autoConfirmUser: false, autoVerifyEmail: false, autoVerifyPhone: false });
+        if (response.autoVerifyEmail) user.email_verified = true;
+      }
+      await trigger('PostAuthentication', 'PostAuthentication_Authentication', user, pending.clientId,
+        { userAttributes: attributes(user), newDeviceUsed: false }, {});
+      if (first) {
+        await trigger('PostConfirmation', 'PostConfirmation_ConfirmSignUp', user, pending.clientId,
+          { userAttributes: attributes(user) }, {});
+        confirmed.add(user.sub);
+        saveState();
+      }
+    } catch (error) {
+      if (error.code !== 'lambda') throw error;
+      const target = new URL(pending.redirectUri);
+      target.searchParams.set('error', 'invalid_request');
+      target.searchParams.set('error_description', error.message);
+      if (pending.appState) target.searchParams.set('state', pending.appState);
+      res.writeHead(302, { location: target.toString() }); res.end(); return;
+    } finally { unlock(); }
     const code = randomUUID();
     codeStore.set(code, {
       ...pending,
-      user: userFromClaims(claims, claims.groups || claims['cognito:groups'] || []),
+      user,
       auth_time: claims.auth_time || clock(),
       scope: 'openid',
       exp: Date.now() + 60000,

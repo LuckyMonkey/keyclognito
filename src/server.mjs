@@ -75,6 +75,11 @@ const config = {
   awsCredentials: awsCredentials(),
   fridgeProvider: process.env.KCG_FRIDGE_PROVIDER || 'Fridge',
   idpHints: jsonSetting('KCG_IDP_HINTS', {}),
+  idpIdentifiers: jsonSetting('KCG_IDP_IDENTIFIERS', {}),
+  triggers: Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('KCG_TRIGGER_') && !['KCG_TRIGGER_TIMEOUT_MS', 'KCG_TRIGGER_LAMBDA_VERSION'].includes(key)).map(([key, value]) => [key.slice(12), value])),
+  triggerTimeoutMs: Number(process.env.KCG_TRIGGER_TIMEOUT_MS || 5000),
+  lambdaVersion: process.env.KCG_TRIGGER_LAMBDA_VERSION,
+  stateFile: process.env.KCG_STATE_FILE,
   passwordMessage: process.env.KCG_PASSWORD_MESSAGE
     || 'This app signs in with Fridge. Use Continue with Fridge.',
 };
