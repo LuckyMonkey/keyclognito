@@ -7,7 +7,7 @@ changes. Their ID tokens, refresh tokens, JWKS and the `cognito-idp` calls they 
 - One small service. Point the app's Cognito endpoint and issuer at it.
 - Keycloak stays the identity provider. Passwords and MFA happen on Keycloak's own pages and never reach the app.
 
-> Status: 0.2 in development. Not affiliated with Amazon Web Services or the Keycloak project. "Cognito" names the
+> Status: 0.3 in development. Not affiliated with Amazon Web Services or the Keycloak project. "Cognito" names the
 > API shape it is compatible with.
 
 ## Why
@@ -33,7 +33,7 @@ There are two ways to establish who the user is:
   Keycloak) passes identity headers. They are trusted **only** together with a shared proxy secret header, which is
   compared in constant time. Without the secret, headers are ignored.
 
-## Supported Cognito surface (0.2)
+## Supported Cognito surface (0.3)
 
 | Cognito | Keyclognito |
 |---|---|
@@ -79,6 +79,10 @@ Token claims match Cognito's:
 | `KCG_AWS_CREDENTIALS_FILE` | `ACCESS_KEY_ID:SECRET` lines. Admin calls must carry a valid SigV4 signature from one of them. |
 | `KCG_FRIDGE_PROVIDER` | Cognito `identity_provider` name for the normal Keycloak login (default `Fridge`). |
 | `KCG_IDP_HINTS` | JSON object mapping Cognito provider names to Keycloak broker aliases, for example `{"Google":"google"}`. |
+| `KCG_IDP_IDENTIFIERS` | JSON object mapping `idp_identifier` values to configured Cognito provider names, e.g. `{"example.com":"Google"}`. |
+| `KCG_STATE_FILE` | Writable JSON state file for refresh sessions, revocations and first-seen brokered users. Set this for restart persistence. |
+| `KCG_TRIGGER_<NAME>` | Invoke URL for a trigger, e.g. `KCG_TRIGGER_PreSignUp=http://pre-sign-up:8080/invoke`. |
+| `KCG_TRIGGER_TIMEOUT_MS`, `KCG_TRIGGER_LAMBDA_VERSION` | Per-invocation timeout in milliseconds (default 5000); `V2_0` selects V2 pre-token events. |
 | `KCG_PASSWORD_MESSAGE` | Message returned by every refused password/MFA-family operation (default `This app signs in with Fridge. Use Continue with Fridge.`). |
 | `KCG_PROXY_SECRET_FILE`, `KCG_PROXY_HEADERS` | Proxy mode only: the shared secret, and header names `id,user,email,groups`. |
 | `KCG_REGION` | Region in tokens and SigV4 scope (default `us-east-1`). |
@@ -89,10 +93,42 @@ The app is configured the way it would be for Cognito:
 - point its hosted-UI domain at Keyclognito;
 - point its token verifier's issuer at `KCG_ISSUER`.
 
+## Triggers
+
+Configure `triggers` on the pool configuration passed to `createKeyclognito`, or set the corresponding
+`KCG_TRIGGER_<NAME>` variables for the server. Each URL receives `POST /invoke` with the event JSON and must
+return the full event JSON with its `response` populated. For example:
+
+```js
+triggers: {
+  PreSignUp: 'http://pre-sign-up:8080/invoke',
+  PreTokenGeneration: { url: 'http://pre-token:8080/invoke', lambdaVersion: 'V2_0' },
+},
+triggerTimeoutMs: 5000,
+stateFile: '/var/lib/keyclognito/state.json',
+idpIdentifiers: { 'example.com': 'Google' },
+```
+
+`PreSignUp` receives token-derived user attributes on the first brokered hosted login observed by Keyclognito;
+`autoVerifyEmail` marks that address verified in Keyclognito state. Brokered Keycloak users are already confirmed,
+so `autoConfirmUser` has no separate Keycloak operation. `PostConfirmation` runs once after that login and
+`PostAuthentication` runs for each hosted login. `PreTokenGeneration` sees user attributes and group configuration
+on hosted authorization-code redemption and refresh; its V1 ID-claim and group overrides, or V2 ID/access claim,
+group and scope overrides, affect the signed tokens. Trigger failures produce `UserLambdaValidationException` on
+token APIs or an `invalid_request` redirect with the trigger error description on hosted sign-in.
+
+Other trigger names are accepted but do not run and are listed in a startup log line. `/exchange` does not run
+hosted-UI triggers. Keycloak does not expose first-broker-login status to this service: first login means the first
+brokered login **observed by this state file**, not necessarily user creation in Keycloak. The Keycloak login and
+user provisioning have already happened when `PreSignUp` runs. Trigger email verification is local to Keyclognito,
+not written to Keycloak. Persist the state file on a private, writable volume; it contains identity attributes and
+refresh session data. Use one Keyclognito instance per state file: the JSON file is not a distributed lock or database.
+Without a state file, the registry is in memory and is lost on restart.
+
 ## Security model
 
 - Signing keys, client secrets and refresh secrets are read from files and never printed or logged.
-- **Refresh tokens** are opaque, MAC'd (HMAC-SHA256), expiring and revocable. With an admin client configured,
+- **Refresh tokens** are opaque, MAC'd (HMAC-SHA256), expiring and revocable; sessions and revocations persist when `KCG_STATE_FILE` is configured. With an admin client configured,
   refreshing re-checks that the Keycloak user is still enabled and re-reads their groups.
 - **Admin operations** require SigV4 from a configured credential (constant-time compare, ±5 minutes clock skew).
   Unsigned admin calls are refused.

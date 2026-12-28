@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createKeyclognito } from '../src/keyclognito.mjs';
-import { startKeycloak, closeKeycloak, setup, request, jsonRequest, jwt, claims } from './helpers.mjs';
+import { startKeycloak, closeKeycloak, setup, request, jsonRequest, jwt, claims, kcClaimOverrides } from './helpers.mjs';
 
 before(startKeycloak);
 after(closeKeycloak);
@@ -33,7 +33,7 @@ async function redeem(app, code) {
 test('federated lifecycle events run once and token overrides apply on hosted and refresh flows', async () => {
   const seen = [];
   const server = await runner((event, res) => {
-    seen.push(event);
+    seen.push(structuredClone(event));
     if (event.triggerSource === 'PreSignUp_ExternalProvider') event.response.autoVerifyEmail = true;
     if (event.triggerSource.startsWith('TokenGeneration_')) event.response.claimsOverrideDetails = {
       claimsToAddOrOverride: { 'custom:role': 'editor' }, claimsToSuppress: ['email'],
@@ -41,6 +41,7 @@ test('federated lifecycle events run once and token overrides apply on hosted an
     };
     res.end(JSON.stringify(event));
   });
+  kcClaimOverrides.email_verified = false;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kcg-trigger-'));
   const config = setup({ stateFile: path.join(dir, 'state.json'), idpHints: { Google: 'google' },
     idpIdentifiers: { 'example.test': 'Google' }, triggers: Object.fromEntries(['PreSignUp', 'PostConfirmation', 'PostAuthentication', 'PreTokenGeneration'].map((name) => [name, server.url])) });
@@ -60,10 +61,13 @@ test('federated lifecycle events run once and token overrides apply on hosted an
     assert.equal(pre.version, '1'); assert.equal(pre.region, 'us-east-1'); assert.equal(pre.userPoolId, 'local_pool');
     assert.equal(pre.userName, 'ada'); assert.equal(pre.callerContext.clientId, 'app');
     assert.equal(pre.request.userAttributes.email, 'ada@example.test');
+    assert.equal(pre.request.userAttributes.email_verified, 'false');
+    assert.equal(seen.find((e) => e.triggerSource === 'PostAuthentication_Authentication').request.userAttributes.email_verified, 'true');
     assert.deepEqual(seen.map((e) => e.triggerSource), ['PreSignUp_ExternalProvider', 'PostAuthentication_Authentication', 'PostConfirmation_ConfirmSignUp', 'TokenGeneration_HostedAuth']);
     app.close(); app = createKeyclognito(config);
     const second = await login(app);
-    await redeem(app, second.searchParams.get('code'));
+    const secondTokens = body(await redeem(app, second.searchParams.get('code')));
+    assert.equal(decode(secondTokens.id_token).email_verified, true);
     const refreshed = await request(app, 'POST', '/oauth2/token', new URLSearchParams({ grant_type: 'refresh_token', client_id: 'app', refresh_token: tokens.refresh_token }).toString());
     assert.equal(decode(body(refreshed).id_token)['custom:role'], 'editor');
     assert.equal(seen.filter((e) => e.triggerSource === 'PostConfirmation_ConfirmSignUp').length, 1);
@@ -74,7 +78,7 @@ test('federated lifecycle events run once and token overrides apply on hosted an
     const denied = await request(app, 'POST', '/oauth2/token', new URLSearchParams({ grant_type: 'refresh_token', client_id: 'app', refresh_token: tokens.refresh_token }).toString());
     assert.equal(body(denied).__type, 'NotAuthorizedException');
     app.close();
-  } finally { await server.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  } finally { delete kcClaimOverrides.email_verified; await server.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('V2 trigger can change access claims, scopes, and ID claims', async () => {
