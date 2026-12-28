@@ -93,7 +93,7 @@ test('V2 trigger can change access claims, scopes, and ID claims', async () => {
     const tokens = body(await redeem(app, redirect.searchParams.get('code')));
     assert.equal(decode(tokens.id_token).idExtra, 'yes');
     const access = decode(tokens.access_token);
-    assert.equal(access.accessExtra, 42); assert.equal(access.username, undefined); assert.equal(access.scope, 'write');
+    assert.equal(access.accessExtra, 42); assert.notEqual(access.username, undefined, 'username is reserved: suppressing it is refused, as on Cognito'); assert.equal(access.scope, 'write');
     app.close();
   } finally { await server.close(); }
 });
@@ -135,4 +135,24 @@ test('unknown identifiers and unsupported trigger names are reported', async () 
   const target = new URL(result.headers.location);
   assert.equal(target.searchParams.get('error'), 'invalid_request'); assert.equal(target.searchParams.get('state'), 'keep');
   app.close();
+});
+
+test('trigger overrides cannot rewrite reserved claims (iss, sub, aud, exp, token_use)', async () => {
+  const server = await runner((event, res) => {
+    event.response.claimsOverrideDetails = {
+      claimsToAddOrOverride: { iss: 'https://evil.test', sub: 'someone-else', aud: 'other-app', exp: 9999999999, token_use: 'access', team: 'blue' },
+      claimsToSuppress: ['iat', 'auth_time'],
+    };
+    res.end(JSON.stringify(event));
+  });
+  try {
+    const app = createKeyclognito(setup({ idpHints: { Google: 'google' }, triggers: { PreTokenGeneration: server.url } }));
+    const redirect = await login(app);
+    const id = decode(body(await redeem(app, redirect.searchParams.get('code'))).id_token);
+    assert.equal(id.team, 'blue');
+    assert.notEqual(id.iss, 'https://evil.test'); assert.notEqual(id.sub, 'someone-else'); assert.notEqual(id.aud, 'other-app');
+    assert.notEqual(id.exp, 9999999999); assert.equal(id.token_use, 'id');
+    assert.notEqual(id.iat, undefined); assert.notEqual(id.auth_time, undefined);
+    app.close();
+  } finally { await server.close(); }
 });

@@ -28,7 +28,7 @@ provisioning. Federated users are already confirmed, and `autoConfirmUser` does 
 `autoVerifyEmail` only changes Keyclognito's local state. PostConfirmation runs once after successful
 PreSignUp and PostAuthentication, and retries if it fails. Single-process state is required: the
 file is not coordinated between replicas, and deleting it resets first-seen and revocation history.
-V1/V2 overrides do not implement Cognito claim restrictions or every optional event field. Trigger
+V1/V2 overrides refuse edits to Cognito's reserved claims (iss, sub, aud, exp, iat, token_use, username and the rest; review fix, test "trigger overrides cannot rewrite reserved claims") but do not implement every optional event field. Trigger
 invocations do not execute for `/exchange` or unsupported trigger types. No real AWS or Keycloak
 instance was used.
 

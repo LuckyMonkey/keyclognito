@@ -246,9 +246,13 @@ export function createKeyclognito(config) {
       throw Object.assign(new Error(`${name} failed with error ${error.message}.`), { code: 'lambda' });
     }
   }
+  // Cognito refuses trigger edits to these claims; so do we (a trigger must not rewrite who issued the token,
+  // for whom, about whom, or until when).
+  const RESERVED_CLAIMS = new Set(['acr', 'amr', 'aud', 'auth_time', 'azp', 'exp', 'iat', 'identities', 'iss', 'sub',
+    'token_use', 'nonce', 'at_hash', 'jti', 'origin_jti', 'event_id', 'client_id', 'username', 'cognito:username', 'scope']);
   function overrideClaims(claims, edits = {}) {
-    for (const key of edits.claimsToSuppress || []) delete claims[key];
-    Object.assign(claims, edits.claimsToAddOrOverride || {});
+    for (const key of edits.claimsToSuppress || []) if (!RESERVED_CLAIMS.has(key)) delete claims[key];
+    for (const [key, value] of Object.entries(edits.claimsToAddOrOverride || {})) if (!RESERVED_CLAIMS.has(key)) claims[key] = value;
   }
   function overrideGroups(id, access, groupOverride) {
     if (!groupOverride) return;
