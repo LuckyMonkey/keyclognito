@@ -57,6 +57,7 @@ export function claims(extra = {}) {
 
 let currentKeycloakIssuer = '';
 let kcServer;
+let keycloakUsers = 0;
 
 function response(res, status, value) {
   res.writeHead(status, { 'content-type': 'application/json' });
@@ -65,8 +66,11 @@ function response(res, status, value) {
 
 const kcChallenges = new Map();
 export const kcSeen = [];
+export const kcClaimOverrides = {};
 
 export async function startKeycloak() {
+  keycloakUsers += 1;
+  if (kcServer) return;
   const publicJwk = keycloakPublic.export({ format: 'jwk' });
   kcServer = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://keycloak.test');
@@ -101,7 +105,7 @@ export async function startKeycloak() {
       if (url.searchParams.get('grant_type') === 'client_credentials' || form.get('grant_type') === 'client_credentials') {
         response(res, 200, { access_token: 'admin-token' });
       } else {
-        response(res, 200, { id_token: jwt(claims()) });
+        response(res, 200, { id_token: jwt(claims(kcClaimOverrides)) });
       }
       return;
     }
@@ -288,5 +292,7 @@ export function tamperSignature(headers) {
 }
 
 export function closeKeycloak() {
-  return new Promise((resolve) => kcServer.close(resolve));
+  keycloakUsers -= 1;
+  if (keycloakUsers) return Promise.resolve();
+  return new Promise((resolve) => kcServer.close(() => { kcServer = undefined; resolve(); }));
 }
