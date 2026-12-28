@@ -1,0 +1,134 @@
+import test, { before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createKeyclognito } from '../src/keyclognito.mjs';
+import { startKeycloak, closeKeycloak, setup, request, jsonRequest, jwt, claims } from './helpers.mjs';
+
+before(startKeycloak);
+after(closeKeycloak);
+const decode = (token) => JSON.parse(Buffer.from(token.split('.')[1], 'base64url'));
+const body = (response) => JSON.parse(response.body);
+async function runner(handler) {
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    await handler(JSON.parse(Buffer.concat(chunks)), res);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return { url: `http://127.0.0.1:${server.address().port}/invoke`, close: () => new Promise((resolve) => server.close(resolve)) };
+}
+async function login(app, query = 'identity_provider=Google') {
+  const start = await request(app, 'GET', `/oauth2/authorize?client_id=app&redirect_uri=http%3A%2F%2Fapp.test%2Fcb&state=keep&${query}`);
+  const kc = new URL(start.headers.location);
+  assert.equal(kc.searchParams.get('kc_idp_hint'), 'google');
+  return new URL((await request(app, 'GET', `/oauth2/callback?${kc.searchParams}`)).headers.location);
+}
+async function redeem(app, code) {
+  return request(app, 'POST', '/oauth2/token', new URLSearchParams({ grant_type: 'authorization_code', client_id: 'app', code }).toString());
+}
+
+test('federated lifecycle events run once and token overrides apply on hosted and refresh flows', async () => {
+  const seen = [];
+  const server = await runner((event, res) => {
+    seen.push(event);
+    if (event.triggerSource === 'PreSignUp_ExternalProvider') event.response.autoVerifyEmail = true;
+    if (event.triggerSource.startsWith('TokenGeneration_')) event.response.claimsOverrideDetails = {
+      claimsToAddOrOverride: { 'custom:role': 'editor' }, claimsToSuppress: ['email'],
+      groupOverrideDetails: { groupsToOverride: ['editors'], iamRolesToOverride: ['role'], preferredRole: 'role' },
+    };
+    res.end(JSON.stringify(event));
+  });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kcg-trigger-'));
+  const config = setup({ stateFile: path.join(dir, 'state.json'), idpHints: { Google: 'google' },
+    idpIdentifiers: { 'example.test': 'Google' }, triggers: Object.fromEntries(['PreSignUp', 'PostConfirmation', 'PostAuthentication', 'PreTokenGeneration'].map((name) => [name, server.url])) });
+  try {
+    let app = createKeyclognito(config);
+    const first = await login(app, 'idp_identifier=example.test');
+    assert.equal(first.searchParams.get('state'), 'keep');
+    const tokens = body(await redeem(app, first.searchParams.get('code')));
+    const id = decode(tokens.id_token);
+    assert.equal(id['custom:role'], 'editor');
+    assert.equal(id.email, undefined);
+    assert.deepEqual(id['cognito:groups'], ['editors']);
+    assert.deepEqual(id['cognito:roles'], ['role']);
+    assert.equal(id['cognito:preferred_role'], 'role');
+    assert.deepEqual(decode(tokens.access_token)['cognito:groups'], ['editors']);
+    const pre = seen[0];
+    assert.equal(pre.version, '1'); assert.equal(pre.region, 'us-east-1'); assert.equal(pre.userPoolId, 'local_pool');
+    assert.equal(pre.userName, 'ada'); assert.equal(pre.callerContext.clientId, 'app');
+    assert.equal(pre.request.userAttributes.email, 'ada@example.test');
+    assert.deepEqual(seen.map((e) => e.triggerSource), ['PreSignUp_ExternalProvider', 'PostAuthentication_Authentication', 'PostConfirmation_ConfirmSignUp', 'TokenGeneration_HostedAuth']);
+    app.close(); app = createKeyclognito(config);
+    const second = await login(app);
+    await redeem(app, second.searchParams.get('code'));
+    const refreshed = await request(app, 'POST', '/oauth2/token', new URLSearchParams({ grant_type: 'refresh_token', client_id: 'app', refresh_token: tokens.refresh_token }).toString());
+    assert.equal(decode(body(refreshed).id_token)['custom:role'], 'editor');
+    assert.equal(seen.filter((e) => e.triggerSource === 'PostConfirmation_ConfirmSignUp').length, 1);
+    assert.equal(seen.filter((e) => e.triggerSource === 'PostAuthentication_Authentication').length, 2);
+    assert.equal(seen.at(-1).triggerSource, 'TokenGeneration_RefreshTokens');
+    assert.equal((await jsonRequest(app, 'RevokeToken', { Token: tokens.refresh_token })).statusCode, 200);
+    app.close(); app = createKeyclognito(config);
+    const denied = await request(app, 'POST', '/oauth2/token', new URLSearchParams({ grant_type: 'refresh_token', client_id: 'app', refresh_token: tokens.refresh_token }).toString());
+    assert.equal(body(denied).__type, 'NotAuthorizedException');
+    app.close();
+  } finally { await server.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('V2 trigger can change access claims, scopes, and ID claims', async () => {
+  const server = await runner((event, res) => {
+    assert.equal(event.version, '2'); assert.deepEqual(event.request.scopes, ['openid']);
+    event.response.claimsAndScopeOverrideDetails = { idTokenGeneration: { claimsToAddOrOverride: { idExtra: 'yes' } }, accessTokenGeneration: { claimsToAddOrOverride: { accessExtra: 42 }, claimsToSuppress: ['username'], scopesToAdd: ['write'], scopesToSuppress: ['openid'] } };
+    res.end(JSON.stringify(event));
+  });
+  try {
+    const app = createKeyclognito(setup({ idpHints: { Google: 'google' }, triggers: { PreTokenGeneration: { url: server.url, lambdaVersion: 'V2_0' } } }));
+    const redirect = await login(app);
+    const tokens = body(await redeem(app, redirect.searchParams.get('code')));
+    assert.equal(decode(tokens.id_token).idExtra, 'yes');
+    const access = decode(tokens.access_token);
+    assert.equal(access.accessExtra, 42); assert.equal(access.username, undefined); assert.equal(access.scope, 'write');
+    app.close();
+  } finally { await server.close(); }
+});
+
+test('trigger failures and timeouts refuse sign-in and refresh with Cognito errors', async () => {
+  let mode = 'error';
+  const server = await runner((event, res) => {
+    if (mode === 'timeout') return;
+    res.statusCode = 400; res.end(JSON.stringify({ errorMessage: 'rejected' }));
+  });
+  try {
+    for (const name of ['PreSignUp', 'PostAuthentication', 'PostConfirmation']) {
+      const app = createKeyclognito(setup({ idpHints: { Google: 'google' }, triggers: { [name]: server.url }, triggerTimeoutMs: 40 }));
+      const target = await login(app);
+      assert.match(target.searchParams.get('error_description'), new RegExp(`${name} failed with error rejected`));
+      app.close();
+    }
+    mode = 'timeout';
+    const app = createKeyclognito(setup({ idpHints: { Google: 'google' }, triggers: { PreSignUp: server.url }, triggerTimeoutMs: 40 }));
+    assert.match((await login(app)).searchParams.get('error_description'), /PreSignUp failed with error timeout/);
+    app.close();
+    mode = 'error';
+    const tokenApp = createKeyclognito(setup({ idpHints: { Google: 'google' }, triggers: { PreTokenGeneration: server.url } }));
+    const redirect = await login(tokenApp);
+    assert.equal(body(await redeem(tokenApp, redirect.searchParams.get('code'))).__type, 'UserLambdaValidationException');
+    const issued = await request(tokenApp, 'POST', '/exchange', '', { authorization: `Bearer ${jwt(claims())}` });
+    const refresh = await request(tokenApp, 'POST', '/oauth2/token', new URLSearchParams({ grant_type: 'refresh_token', client_id: 'app', refresh_token: body(issued).refresh_token }).toString());
+    assert.equal(body(refresh).__type, 'UserLambdaValidationException');
+    assert.match(body(refresh).message, /PreTokenGeneration failed with error rejected/);
+    tokenApp.close();
+  } finally { await server.close(); }
+});
+
+test('unknown identifiers and unsupported trigger names are reported', async () => {
+  const logs = [];
+  const app = createKeyclognito(setup({ triggers: { CustomMessage: 'http://unused' }, logger: { error: (value) => logs.push(value) } }));
+  assert.match(logs[0], /CustomMessage/);
+  const result = await request(app, 'GET', '/oauth2/authorize?client_id=app&redirect_uri=http%3A%2F%2Fapp.test%2Fcb&idp_identifier=missing&state=keep');
+  const target = new URL(result.headers.location);
+  assert.equal(target.searchParams.get('error'), 'invalid_request'); assert.equal(target.searchParams.get('state'), 'keep');
+  app.close();
+});

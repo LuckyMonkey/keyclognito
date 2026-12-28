@@ -203,12 +203,15 @@ export function createKeyclognito(config) {
   const revoked = new Map(saved.revoked || []);
   for (const [id, user] of saved.refresh || []) if (user.exp > clock()) refreshStore.set(id, user);
   const confirmed = new Set(saved.confirmed || []);
+  const verifiedEmails = new Map(saved.verifiedEmails || []);
   let callbackLock = Promise.resolve();
   function saveState() {
     if (!stateFile) return;
+    for (const [id, expiry] of revoked) if (expiry <= clock()) revoked.delete(id);
+    for (const [id, session] of refreshStore) if (session.exp <= clock()) refreshStore.delete(id);
     const temp = `${stateFile}.${process.pid}.${randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(temp, text({ revoked: [...revoked], refresh: [...refreshStore], confirmed: [...confirmed] }), { mode: 0o600 });
+      fs.writeFileSync(temp, text({ revoked: [...revoked], refresh: [...refreshStore], confirmed: [...confirmed], verifiedEmails: [...verifiedEmails] }), { mode: 0o600 });
       fs.renameSync(temp, stateFile);
     } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
   }
@@ -236,6 +239,7 @@ export function createKeyclognito(config) {
         throw new Error(error.errorMessage || error.message || `HTTP ${result.status}`);
       }
       const output = JSON.parse(result.body.toString());
+      if (output?.errorMessage) throw new Error(output.errorMessage);
       if (!output || typeof output.response !== 'object' || !output.response || Array.isArray(output.response)) throw new Error('invalid response');
       return output.response;
     } catch (error) {
@@ -247,11 +251,21 @@ export function createKeyclognito(config) {
     Object.assign(claims, edits.claimsToAddOrOverride || {});
   }
   function overrideGroups(id, access, groupOverride) {
-    if (!groupOverride || !Object.hasOwn(groupOverride, 'groupsToOverride')) return;
-    const groups = groupOverride.groupsToOverride;
-    for (const claims of [id, access]) {
-      if (groups?.length) claims['cognito:groups'] = groups;
-      else delete claims['cognito:groups'];
+    if (!groupOverride) return;
+    if (Object.hasOwn(groupOverride, 'groupsToOverride')) {
+      const groups = groupOverride.groupsToOverride;
+      for (const claims of [id, access]) {
+        if (groups?.length) claims['cognito:groups'] = groups;
+        else delete claims['cognito:groups'];
+      }
+    }
+    if (Object.hasOwn(groupOverride, 'iamRolesToOverride')) {
+      if (groupOverride.iamRolesToOverride?.length) id['cognito:roles'] = groupOverride.iamRolesToOverride;
+      else delete id['cognito:roles'];
+    }
+    if (Object.hasOwn(groupOverride, 'preferredRole')) {
+      if (groupOverride.preferredRole) id['cognito:preferred_role'] = groupOverride.preferredRole;
+      else delete id['cognito:preferred_role'];
     }
   }
   let jwksCache;
@@ -917,11 +931,12 @@ export function createKeyclognito(config) {
     await previous;
     try {
       const first = pending.brokered && !confirmed.has(user.sub);
+      if (user.email && verifiedEmails.get(user.sub) === user.email) user.email_verified = true;
       if (first) {
         const response = await trigger('PreSignUp', 'PreSignUp_ExternalProvider', user, pending.clientId,
           { userAttributes: attributes(user), validationData: null, clientMetadata: null },
           { autoConfirmUser: false, autoVerifyEmail: false, autoVerifyPhone: false });
-        if (response.autoVerifyEmail) user.email_verified = true;
+        if (response.autoVerifyEmail && user.email) { user.email_verified = true; verifiedEmails.set(user.sub, user.email); }
       }
       await trigger('PostAuthentication', 'PostAuthentication_Authentication', user, pending.clientId,
         { userAttributes: attributes(user), newDeviceUsed: false }, {});
