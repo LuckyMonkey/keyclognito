@@ -627,6 +627,25 @@ export function createKeyclognito(config) {
     });
   }
 
+  // Off unless config.allowAdminDeleteUser: users belong to Keycloak, and only a development realm should let an
+  // app's tooling (a "delete all dev data" hook, for example) remove them through the Cognito API.
+  async function adminDeleteUser(data, res) {
+    if (!config.allowAdminDeleteUser) throw Object.assign(new Error('delete is off'), { code: 'delete-off' });
+    const username = String(data.Username || '');
+    const lookup = await adminRequest(`/users?username=${encodeURIComponent(username)}&exact=true`);
+    if (lookup.status !== 200) throw new Error('user');
+    const list = parseJson(lookup.body);
+    const user = Array.isArray(list) ? list.find((u) => u.username === username) : null;
+    if (!user) throw Object.assign(new Error('no such user'), { code: 'not-found' });
+    const response = await adminRequest(`/users/${encodeURIComponent(user.id)}`, { method: 'DELETE' });
+    if (response.status === 404) throw Object.assign(new Error('no such user'), { code: 'not-found' });
+    if (response.status >= 300) throw new Error('user');
+    // The deleted user's sessions end with the account.
+    for (const [rid, session] of refreshStore) if (session.sub === user.id) revoked.set(rid, session.exp);
+    saveState();
+    send(res, 200, {});
+  }
+
   async function adminUpdateUserAttributes(data, res) {
     const username = String(data.Username || '');
     const lookup = await adminRequest(`/users?username=${encodeURIComponent(username)}&exact=true`);
@@ -726,7 +745,7 @@ export function createKeyclognito(config) {
     const data = parseJson(body);
     const adminOperations = new Set([
       'AdminGetUser', 'AdminCreateUser', 'AdminUpdateUserAttributes',
-      'AdminLinkProviderForUser', 'ListUsers', 'ListIdentityProviders',
+      'AdminLinkProviderForUser', 'ListUsers', 'ListIdentityProviders', 'AdminDeleteUser',
     ]);
     try {
       if (adminOperations.has(operation)) requireSignature(req, body);
@@ -787,6 +806,10 @@ export function createKeyclognito(config) {
         await adminUpdateUserAttributes(data, res);
         return;
       }
+      if (operation === 'AdminDeleteUser') {
+        await adminDeleteUser(data, res);
+        return;
+      }
       if (operation === 'AdminLinkProviderForUser') {
         await adminLinkProvider(data, res);
         return;
@@ -816,6 +839,11 @@ export function createKeyclognito(config) {
       }
       if (error.code === 'not-found') {
         sendError(res, 'UserNotFoundException', 'User does not exist.');
+        return;
+      }
+      if (error.code === 'delete-off') {
+        sendError(res, 'NotAuthorizedException',
+          'Users are managed in Keycloak. AdminDeleteUser is off (KCG_ALLOW_ADMIN_DELETE_USER=1 turns it on, for a development realm).');
         return;
       }
       if (error.code === 'unsigned') {

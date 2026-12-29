@@ -382,6 +382,43 @@ test('AdminGetUser finds the user by Keycloak username, and says UserNotFoundExc
   app.close();
 });
 
+test('AdminDeleteUser is off by default, and when turned on deletes the Keycloak user and ends its sessions', async () => {
+  const ask = async (app, name, headers = {}) => {
+    const text = JSON.stringify({ UserPoolId: 'local_pool', Username: name });
+    return request(app, 'POST', '/', text, {
+      ...signRequest({ body: text }),
+      'content-type': 'application/x-amz-json-1.1',
+      'x-amz-target': 'AWSCognitoIdentityProviderService.AdminDeleteUser',
+      ...headers,
+    });
+  };
+  users.set('u9', { id: 'u9', username: 'temp', email: 'temp@example.test', enabled: true, groups: [] });
+  try {
+    const off = createKeyclognito(setup());
+    const refused = await ask(off, 'temp');
+    assert.equal(refused.statusCode, 400);
+    assert.equal(body(refused).__type, 'NotAuthorizedException');
+    assert.ok(users.has('u9'));
+    off.close();
+
+    const on = createKeyclognito(setup({ allowAdminDeleteUser: true }));
+    const unsigned = await ask(on, 'temp', { authorization: '' });
+    assert.equal(body(unsigned).__type, 'MissingAuthenticationTokenException');
+    assert.ok(users.has('u9'));
+    const done = await ask(on, 'temp');
+    assert.equal(done.statusCode, 200);
+    assert.deepEqual(body(done), {});
+    assert.ok(!users.has('u9'));
+    assert.ok(users.has('u1'));
+    const again = await ask(on, 'temp');
+    assert.equal(again.statusCode, 400);
+    assert.equal(body(again).__type, 'UserNotFoundException');
+    on.close();
+  } finally {
+    users.delete('u9');
+  }
+});
+
 test('all password-family operations refuse without exposing request passwords', async () => {
   const logs = [];
   const app = createKeyclognito(setup({ logger: { error(message) { logs.push(message); } } }));

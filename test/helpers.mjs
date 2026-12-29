@@ -121,6 +121,11 @@ export async function startKeycloak() {
       else response(res, 204, {});
       return;
     }
+    const remove = url.pathname.match(/\/users\/([^/]+)$/);
+    if (remove && req.method === 'DELETE') {
+      response(res, users.delete(remove[1]) ? 204 : 404, {});
+      return;
+    }
     const update = url.pathname.match(/\/users\/([^/]+)$/);
     if (update && req.method === 'PUT') {
       const user = users.get(update[1]);

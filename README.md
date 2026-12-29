@@ -42,6 +42,7 @@ There are two ways to establish who the user is:
 | `InitiateAuth` (REFRESH_TOKEN_AUTH / REFRESH_TOKEN), `GetTokensFromRefreshToken`, `RevokeToken`, `GetUser`, `GlobalSignOut` | yes |
 | `AdminGetUser`, `AdminCreateUser`, `AdminUpdateUserAttributes`, `AdminLinkProviderForUser`, `ListUsers`, `ListIdentityProviders` | yes, through Keycloak's admin REST API, SigV4-authenticated; `ListUsers` supports Cognito equality/prefix filters and MACed pagination |
 | `SignUp`, `ConfirmSignUp`, `ResendConfirmationCode`, `ForgotPassword`, `ConfirmForgotPassword`, password `InitiateAuth`, `RespondToAuthChallenge`, `AssociateSoftwareToken`, `VerifySoftwareToken`, `SetUserMFAPreference`, `AdminSetUserPassword`, `ChangePassword` | refused individually with `NotAuthorizedException` and `KCG_PASSWORD_MESSAGE` (by design) |
+| `AdminDeleteUser` | off by default (`NotAuthorizedException`: users are managed in Keycloak). With `KCG_ALLOW_ADMIN_DELETE_USER=1` it deletes the Keycloak user and ends the user's sessions: for development realms, where an app's own tooling clears its test users |
 | anything else | `UnsupportedOperationException` naming the operation |
 
 ### Continue with Fridge in Matt's apps
@@ -77,6 +78,7 @@ Token claims match Cognito's:
 | `KCG_KEYCLOAK_CLIENT_ID`, `KCG_KEYCLOAK_CLIENT_SECRET_FILE` | Keycloak client for the login redirect and code exchange. |
 | `KCG_KEYCLOAK_ADMIN_CLIENT_ID`, `KCG_KEYCLOAK_ADMIN_SECRET_FILE` | Service account for admin calls (needs view-users/manage-users; on Keycloak 26+ also the `kc-admin-api` audience scope). |
 | `KCG_AWS_CREDENTIALS_FILE` | `ACCESS_KEY_ID:SECRET` lines. Admin calls must carry a valid SigV4 signature from one of them. |
+| `KCG_ALLOW_ADMIN_DELETE_USER` | `1` lets a signed `AdminDeleteUser` delete the Keycloak user. Unset: refused. Development realms only. |
 | `KCG_FRIDGE_PROVIDER` | Cognito `identity_provider` name for the normal Keycloak login (default `Fridge`). |
 | `KCG_IDP_HINTS` | JSON object mapping Cognito provider names to Keycloak broker aliases, for example `{"Google":"google"}`. |
 | `KCG_IDP_IDENTIFIERS` | JSON object mapping `idp_identifier` values to configured Cognito provider names, e.g. `{"example.com":"Google"}`. |

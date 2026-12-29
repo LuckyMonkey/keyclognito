@@ -80,6 +80,7 @@ const config = {
   triggerTimeoutMs: Number(process.env.KCG_TRIGGER_TIMEOUT_MS || 5000),
   lambdaVersion: process.env.KCG_TRIGGER_LAMBDA_VERSION,
   stateFile: process.env.KCG_STATE_FILE,
+  allowAdminDeleteUser: process.env.KCG_ALLOW_ADMIN_DELETE_USER === '1',
   passwordMessage: process.env.KCG_PASSWORD_MESSAGE
     || 'This app signs in with Fridge. Use Continue with Fridge.',
 };
