@@ -566,3 +566,43 @@ test('a Cognito-style issuer with a path serves JWKS under the pool, and the hos
   assert.equal((await request(app, 'GET', '/other/.well-known/jwks.json')).statusCode !== 200, true);
   app.close();
 });
+
+test('a gateway that vouches for a browser completes the Fridge sign-in without Keycloak, for listed users only', async () => {
+  const verifier = 'v'.repeat(48);
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  const path = `/oauth2/authorize?client_id=app&redirect_uri=http%3A%2F%2Fapp.test%2Fcb&state=keep&code_challenge=${challenge}&code_challenge_method=S256`;
+  const settings = { proxySecret: 'gate', proxySignIn: { owner: 'ada', ghost: 'nobody' }, idpHints: { Google: 'google' },
+    keycloakAdminClientId: 'admin', keycloakAdminClientSecret: 's' };
+  const app = createKeyclognito(setup(settings));
+  const gate = { 'x-proxy-secret': 'gate', 'x-auth-user': 'owner', 'x-auth-user-id': 'f1' };
+  const place = async (extra, headers, on = app) => new URL((await request(on, 'GET', path + extra, '', headers)).headers.location);
+  const done = await place('&identity_provider=Fridge', gate);
+  assert.equal(done.origin + done.pathname, 'http://app.test/cb');
+  assert.equal(done.searchParams.get('state'), 'keep');
+  const form = (over = {}) => new URLSearchParams({ grant_type: 'authorization_code', client_id: 'app', code: done.searchParams.get('code'),
+    redirect_uri: 'http://app.test/cb', code_verifier: verifier, ...over }).toString();
+  const result = await request(app, 'POST', '/oauth2/token', form());
+  assert.equal(result.statusCode, 200);
+  const id = decode(body(result).id_token);
+  assert.equal(id.sub, 'u1');
+  assert.equal(id['cognito:username'], 'ada');
+  assert.equal(id.email, 'ada@example.test');
+  assert.deepEqual(id['cognito:groups'], ['developer']);
+  assert.notEqual((await request(app, 'POST', '/oauth2/token', form())).statusCode, 200, 'a code works once');
+  const again = await place('&identity_provider=Fridge', gate);
+  assert.notEqual((await request(app, 'POST', '/oauth2/token', form({ code: again.searchParams.get('code'), code_verifier: 'w'.repeat(48) }))).statusCode, 200, 'the app\'s PKCE still counts');
+  const asks = (url) => url.pathname.endsWith('/protocol/openid-connect/auth');
+  for (const [why, extra, headers] of [
+    ['no headers', '', {}], ['no secret', '', { ...gate, 'x-proxy-secret': '' }], ['wrong secret', '', { ...gate, 'x-proxy-secret': 'gata' }],
+    ['someone else', '', { ...gate, 'x-auth-user': 'eve' }], ['no name', '', { ...gate, 'x-auth-user': undefined }], ['a built-in name', '', { ...gate, 'x-auth-user': 'constructor' }],
+    ['a Keycloak user that is not there', '', { ...gate, 'x-auth-user': 'ghost' }], ['prompt=login', '&prompt=login', gate], ['another provider', '&identity_provider=Google', gate],
+  ]) assert.equal(asks(await place(extra, headers)), true, why);
+  users.get('u1').enabled = false;
+  assert.equal(asks(await place('', gate)), true, 'a disabled user');
+  users.get('u1').enabled = true;
+  assert.equal((await request(app, 'GET', path.replace('app.test', 'evil.test'), '', gate)).statusCode, 400);
+  app.close();
+  const off = createKeyclognito(setup({ ...settings, proxySignIn: undefined }));
+  assert.equal(asks(await place('', gate, off)), true, 'off by default');
+  off.close();
+});

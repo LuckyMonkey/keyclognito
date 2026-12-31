@@ -87,6 +87,7 @@ Token claims match Cognito's:
 | `KCG_TRIGGER_TIMEOUT_MS`, `KCG_TRIGGER_LAMBDA_VERSION` | Per-invocation timeout in milliseconds (default 5000); `V2_0` selects V2 pre-token events. |
 | `KCG_PASSWORD_MESSAGE` | Message returned by every refused password/MFA-family operation (default `This app signs in with Fridge. Use Continue with Fridge.`). |
 | `KCG_PROXY_SECRET_FILE`, `KCG_PROXY_HEADERS` | Proxy mode only: the shared secret, and header names `id,user,email,groups`. |
+| `KCG_PROXY_SIGN_IN` | Off by default. JSON, gateway user name to Keycloak username, e.g. `{"owner":"ada"}`. The hosted sign-in through the Fridge provider then completes without Keycloak's page for a browser that the gateway has already signed in. Needs `KCG_PROXY_SECRET_FILE` and the admin client; works with `KCG_TRUST=oidc`. The gateway must set the secret and identity headers itself, and strip any that a browser sends. Anyone not in the list, and `prompt=login`, gets Keycloak's page. |
 | `KCG_REGION` | Region in tokens and SigV4 scope (default `us-east-1`). |
 | `KCG_ID_TOKEN_TTL`, `KCG_REFRESH_TTL` | Seconds (defaults 3600 and 2592000). |
 

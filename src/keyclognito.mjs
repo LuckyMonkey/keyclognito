@@ -378,6 +378,27 @@ export function createKeyclognito(config) {
     };
   }
 
+  // The Keycloak user for someone the gateway in front has already signed in, or null: then Keycloak asks as usual.
+  // Only with the proxy secret, and only for the names in config.proxySignIn (gateway user -> Keycloak username).
+  async function proxyUser(req, url) {
+    const names = config.proxySignIn;
+    if (!names || !req || (url.searchParams.get('prompt') || '').split(' ').includes('login')) return null;
+    let passed;
+    try { passed = proxyClaims(req).preferred_username; } catch { return null; }
+    if (typeof passed !== 'string' || !Object.hasOwn(names, passed)) return null;
+    const username = String(names[passed]);
+    const found = await adminRequest(`/users?username=${encodeURIComponent(username)}&exact=true`);
+    if (found.status !== 200) throw new Error('user');
+    const user = parseJson(found.body).find?.((u) => u.username === username);
+    if (!user || user.enabled === false) return null;
+    const groups = await adminRequest(`/users/${encodeURIComponent(user.id)}/groups`);
+    if (groups.status !== 200) throw new Error('groups');
+    const claims = { sub: user.id, preferred_username: user.username, email: user.email, email_verified: user.emailVerified === true,
+      given_name: user.firstName, family_name: user.lastName, name: [user.firstName, user.lastName].filter(Boolean).join(' ') };
+    for (const [key, value] of Object.entries(claims)) if (value === undefined || value === '') delete claims[key];
+    return hostedUser(claims, parseJson(groups.body).map((group) => group.path || group.name).filter(Boolean));
+  }
+
   async function identity(req) {
     if (trust === 'proxy') {
       const claims = proxyClaims(req);
@@ -871,7 +892,7 @@ export function createKeyclognito(config) {
     }
   }
 
-  function authorize(url, res) {
+  async function authorize(url, res, req) {
     const clientId = url.searchParams.get('client_id');
     const redirectUri = url.searchParams.get('redirect_uri');
     if (!clients.has(clientId) || !redirects.has(redirectUri)) {
@@ -898,6 +919,14 @@ export function createKeyclognito(config) {
       res.writeHead(302, { location: target.toString() });
       res.end();
       return;
+    }
+    if (provider === fridgeProvider) {
+      const user = await proxyUser(req, url);
+      if (user) {
+        await finishSignIn({ clientId, redirectUri, appState: url.searchParams.get('state'), challenge: url.searchParams.get('code_challenge'), brokered: false },
+          user, clock(), res);
+        return;
+      }
     }
     const state = randomUUID();
     const callback = `${hostedUi}/oauth2/callback`;
@@ -953,10 +982,19 @@ export function createKeyclognito(config) {
     }
     const keycloakToken = parseJson(response.body).id_token;
     const claims = await verifyOidc(keycloakToken);
-    const user = userFromClaims(claims, claims.groups || claims['cognito:groups'] || []);
+    await finishSignIn(pending, hostedUser(claims, claims.groups || claims['cognito:groups'] || []), claims.auth_time || clock(), res);
+  }
+
+  function hostedUser(claims, groups) {
+    const user = userFromClaims(claims, groups);
     user.attributes = Object.fromEntries(Object.entries(claims).filter(([key, value]) =>
       !['iss', 'aud', 'exp', 'iat', 'auth_time', 'groups', 'cognito:groups', 'azp'].includes(key)
       && ['string', 'boolean', 'number'].includes(typeof value)).map(([key, value]) => [key, String(value)]));
+    return user;
+  }
+
+  // Someone is signed in: the triggers, then the app's code.
+  async function finishSignIn(pending, user, authTime, res) {
     const previous = callbackLock;
     let unlock;
     callbackLock = new Promise((resolve) => { unlock = resolve; });
@@ -990,7 +1028,7 @@ export function createKeyclognito(config) {
     codeStore.set(code, {
       ...pending,
       user,
-      auth_time: claims.auth_time || clock(),
+      auth_time: authTime,
       scope: 'openid',
       exp: Date.now() + 60000,
     });
@@ -1046,7 +1084,7 @@ export function createKeyclognito(config) {
         return;
       }
       if (req.method === 'GET' && path === '/oauth2/authorize') {
-        authorize(url, res);
+        await authorize(url, res, req);
         return;
       }
       if (req.method === 'GET' && path === '/oauth2/callback') {
