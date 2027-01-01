@@ -1138,15 +1138,16 @@ export function createKeyclognito(config) {
           { autoConfirmUser: false, autoVerifyEmail: false, autoVerifyPhone: false });
         if (response.autoVerifyEmail && user.email) { user.email_verified = true; verifiedEmails.set(user.sub, user.email); }
       }
-      await trigger('PreAuthentication', 'PreAuthentication_Authentication', user, pending.clientId,
-        { userAttributes: attributes(user), validationData: null, userNotFound: false }, {});
-      await trigger('PostAuthentication', 'PostAuthentication_Authentication', user, pending.clientId,
-        { userAttributes: attributes(user), newDeviceUsed: false }, {});
       if (first) {
         await trigger('PostConfirmation', 'PostConfirmation_ConfirmSignUp', user, pending.clientId,
           { userAttributes: attributes(user) }, {});
         confirmed.add(user.sub);
         saveState();
+      } else {
+        await trigger('PreAuthentication', 'PreAuthentication_Authentication', user, pending.clientId,
+          { userAttributes: attributes(user), validationData: null, userNotFound: false }, {});
+        await trigger('PostAuthentication', 'PostAuthentication_Authentication', user, pending.clientId,
+          { userAttributes: attributes(user), newDeviceUsed: false }, {});
       }
     } catch (error) {
       if (error.code !== 'lambda') throw error;

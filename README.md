@@ -85,6 +85,7 @@ Token claims match Cognito's:
 | `KCG_STATE_FILE` | Writable JSON state file for refresh sessions, revocations and first-seen brokered users. Set this for restart persistence. |
 | `KCG_TRIGGER_<NAME>` | Invoke URL for a trigger, e.g. `KCG_TRIGGER_PreSignUp=http://pre-sign-up:8080/invoke`. |
 | `KCG_TRIGGER_TIMEOUT_MS`, `KCG_TRIGGER_LAMBDA_VERSION` | Per-invocation timeout in milliseconds (default 5000); `V2_0` selects V2 pre-token events. |
+| `KCG_TRIGGER_STRICT` | Set to `1` to reject unsupported configured triggers at startup. |
 | `KCG_PASSWORD_MESSAGE` | Message returned by every refused password/MFA-family operation (default `This app signs in with Fridge. Use Continue with Fridge.`). |
 | `KCG_PROXY_SECRET_FILE`, `KCG_PROXY_HEADERS` | Proxy mode only: the shared secret, and header names `id,user,email,groups`. |
 | `KCG_PROXY_SIGN_IN` | Off by default. JSON, gateway user name to Keycloak username, e.g. `{"owner":"ada"}`. The hosted sign-in through the Fridge provider then completes without Keycloak's page for a browser that the gateway has already signed in. Needs `KCG_PROXY_SECRET_FILE` and the admin client; works with `KCG_TRUST=oidc`. The gateway must set the secret and identity headers itself, and strip any that a browser sends. Anyone not in the list, and `prompt=login`, gets Keycloak's page. |
@@ -114,13 +115,14 @@ idpIdentifiers: { 'example.com': 'Google' },
 
 `PreSignUp` receives token-derived user attributes on the first brokered hosted login observed by Keyclognito;
 `autoVerifyEmail` marks that address verified in Keyclognito state. Brokered Keycloak users are already confirmed,
-so `autoConfirmUser` has no separate Keycloak operation. `PostConfirmation` runs once after that login and
-`PostAuthentication` runs for each hosted login. `PreTokenGeneration` sees user attributes and group configuration
+so `autoConfirmUser` has no separate Keycloak operation. On the first brokered login `PostConfirmation` follows
+`PreSignUp`; on later brokered logins `PreAuthentication` precedes `PostAuthentication`. `PreTokenGeneration` sees user attributes and group configuration
 on hosted authorization-code redemption and refresh; its V1 ID-claim and group overrides, or V2 ID/access claim,
 group and scope overrides, affect the signed tokens. Trigger failures produce `UserLambdaValidationException` on
 token APIs or an `invalid_request` redirect with the trigger error description on hosted sign-in.
 
-Other trigger names are accepted but do not run and are listed in a startup log line. `/exchange` does not run
+Other trigger names are accepted but do not run and are listed with their reasons in a startup log line. Set
+`strictTriggers: true` (or `KCG_TRIGGER_STRICT=1`) to refuse them at startup. `/exchange` does not run
 hosted-UI triggers. Keycloak does not expose first-broker-login status to this service: first login means the first
 brokered login **observed by this state file**, not necessarily user creation in Keycloak. The Keycloak login and
 user provisioning have already happened when `PreSignUp` runs. Trigger email verification is local to Keyclognito,

@@ -44,7 +44,7 @@ test('federated lifecycle events run once and token overrides apply on hosted an
   kcClaimOverrides.email_verified = false;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kcg-trigger-'));
   const config = setup({ stateFile: path.join(dir, 'state.json'), idpHints: { Google: 'google' },
-    idpIdentifiers: { 'example.test': 'Google' }, triggers: Object.fromEntries(['PreSignUp', 'PostConfirmation', 'PostAuthentication', 'PreTokenGeneration'].map((name) => [name, server.url])) });
+    idpIdentifiers: { 'example.test': 'Google' }, triggers: Object.fromEntries(['InboundFederation', 'PreSignUp', 'PostConfirmation', 'PreAuthentication', 'PostAuthentication', 'PreTokenGeneration'].map((name) => [name, server.url])) });
   try {
     let app = createKeyclognito(config);
     const first = await login(app, 'idp_identifier=example.test');
@@ -57,21 +57,23 @@ test('federated lifecycle events run once and token overrides apply on hosted an
     assert.deepEqual(id['cognito:roles'], ['role']);
     assert.equal(id['cognito:preferred_role'], 'role');
     assert.deepEqual(decode(tokens.access_token)['cognito:groups'], ['editors']);
-    const pre = seen[0];
+    const pre = seen.find((e) => e.triggerSource === 'PreSignUp_ExternalProvider');
     assert.equal(pre.version, '1'); assert.equal(pre.region, 'us-east-1'); assert.equal(pre.userPoolId, 'local_pool');
     assert.equal(pre.userName, 'ada'); assert.equal(pre.callerContext.clientId, 'app');
     assert.equal(pre.request.userAttributes.email, 'ada@example.test');
     assert.equal(pre.request.userAttributes.email_verified, 'false');
-    assert.equal(seen.find((e) => e.triggerSource === 'PostAuthentication_Authentication').request.userAttributes.email_verified, 'true');
-    assert.deepEqual(seen.map((e) => e.triggerSource), ['PreSignUp_ExternalProvider', 'PostAuthentication_Authentication', 'PostConfirmation_ConfirmSignUp', 'TokenGeneration_HostedAuth']);
+    // Customizing user pool workflows with Lambda triggers: first federated sign-in has no authentication triggers.
+    assert.deepEqual(seen.map((e) => e.triggerSource), ['InboundFederation_ExternalProvider', 'PreSignUp_ExternalProvider', 'PostConfirmation_ConfirmSignUp', 'TokenGeneration_HostedAuth']);
     app.close(); app = createKeyclognito(config);
     const second = await login(app);
     const secondTokens = body(await redeem(app, second.searchParams.get('code')));
     assert.equal(decode(secondTokens.id_token).email_verified, true);
+    assert.deepEqual(seen.slice(4).map((e) => e.triggerSource), ['InboundFederation_ExternalProvider', 'PreAuthentication_Authentication', 'PostAuthentication_Authentication', 'TokenGeneration_HostedAuth']);
+    assert.equal(seen.find((e) => e.triggerSource === 'PostAuthentication_Authentication').request.userAttributes.email_verified, 'true');
     const refreshed = await request(app, 'POST', '/oauth2/token', new URLSearchParams({ grant_type: 'refresh_token', client_id: 'app', refresh_token: tokens.refresh_token }).toString());
     assert.equal(decode(body(refreshed).id_token)['custom:role'], 'editor');
     assert.equal(seen.filter((e) => e.triggerSource === 'PostConfirmation_ConfirmSignUp').length, 1);
-    assert.equal(seen.filter((e) => e.triggerSource === 'PostAuthentication_Authentication').length, 2);
+    assert.equal(seen.filter((e) => e.triggerSource === 'PostAuthentication_Authentication').length, 1);
     assert.equal(seen.at(-1).triggerSource, 'TokenGeneration_RefreshTokens');
     assert.equal((await jsonRequest(app, 'RevokeToken', { Token: tokens.refresh_token })).statusCode, 200);
     app.close(); app = createKeyclognito(config);
@@ -101,12 +103,15 @@ test('V2 trigger can change access claims, scopes, and ID claims', async () => {
 test('trigger failures and timeouts refuse sign-in and refresh with Cognito errors', async () => {
   let mode = 'error';
   const server = await runner((event, res) => {
+    if (mode === 'ok') return res.end(JSON.stringify(event));
     if (mode === 'timeout') return;
     res.statusCode = 400; res.end(JSON.stringify({ errorMessage: 'rejected' }));
   });
   try {
     for (const name of ['PreSignUp', 'PostAuthentication', 'PostConfirmation']) {
       const app = createKeyclognito(setup({ idpHints: { Google: 'google' }, triggers: { [name]: server.url }, triggerTimeoutMs: 40 }));
+      // Customizing user pool workflows with Lambda triggers: post authentication starts on subsequent sign-ins.
+      if (name === 'PostAuthentication') { mode = 'ok'; assert.ok((await login(app)).searchParams.get('code')); mode = 'error'; }
       const target = await login(app);
       assert.match(target.searchParams.get('error_description'), new RegExp(`${name} failed with error rejected`));
       app.close();
@@ -135,6 +140,52 @@ test('unknown identifiers and unsupported trigger names are reported', async () 
   const target = new URL(result.headers.location);
   assert.equal(target.searchParams.get('error'), 'invalid_request'); assert.equal(target.searchParams.get('state'), 'keep');
   app.close();
+});
+
+test('strict trigger configuration rejects unsupported triggers and releases the state lock', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kcg-strict-'));
+  const stateFile = path.join(dir, 'state.json');
+  const unsupported = { UserMigration: 'unused', CustomMessage: 'unused', DefineAuthChallenge: 'unused', MadeUp: 'unused' };
+  try {
+    assert.throws(() => createKeyclognito(setup({ stateFile, triggers: unsupported, strictTriggers: true })), (error) => {
+      assert.match(error.message, /UserMigration: password and recovery stay in Keycloak/);
+      assert.match(error.message, /CustomMessage: messages stay in Keycloak/);
+      assert.match(error.message, /DefineAuthChallenge: custom challenges require a password or challenge path in Keycloak/);
+      assert.match(error.message, /MadeUp: unknown trigger/);
+      return true;
+    });
+    const logs = [];
+    const app = createKeyclognito(setup({ stateFile, triggers: unsupported, logger: { error: (line) => logs.push(line) } }));
+    assert.match(logs[0], /UserMigration: password and recovery stay in Keycloak/);
+    assert.match(logs[0], /MadeUp: unknown trigger/);
+    app.close();
+    const strictApp = createKeyclognito(setup({ stateFile, strictTriggers: true, triggers: { PreSignUp: 'unused' } }));
+    strictApp.close();
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('hostile trigger responses fail closed and redirects are not followed', async () => {
+  let mode = 'large';
+  let redirectHits = 0;
+  const target = await runner((event, res) => { redirectHits++; res.end(JSON.stringify(event)); });
+  const server = await runner((event, res) => {
+    if (mode === 'large') res.end('x'.repeat(65537));
+    else if (mode === 'json') res.end('not JSON');
+    else if (mode === 'redirect') { res.writeHead(302, { location: target.url }); res.end(); }
+    else setTimeout(() => res.end(JSON.stringify(event)), 150);
+  });
+  try {
+    const app = createKeyclognito(setup({ idpHints: { Google: 'google' }, triggers: { PreSignUp: server.url }, triggerTimeoutMs: 40 }));
+    for (const [next, error] of [['large', /response too large/], ['json', /JSON|Unexpected token/], ['redirect', /HTTP 302/], ['slow', /timeout/]]) {
+      mode = next;
+      const result = await login(app);
+      assert.equal(result.searchParams.get('error'), 'invalid_request');
+      assert.match(result.searchParams.get('error_description'), error);
+      assert.equal(result.searchParams.get('code'), null);
+    }
+    assert.equal(redirectHits, 0);
+    app.close();
+  } finally { await server.close(); await target.close(); }
 });
 
 test('trigger overrides cannot rewrite reserved claims (iss, sub, aud, exp, token_use)', async () => {
