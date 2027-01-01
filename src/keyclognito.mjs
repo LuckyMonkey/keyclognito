@@ -12,10 +12,87 @@ import {
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import path from 'node:path';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
+
+const heldStateFiles = new Set();
 import { verifySigV4 } from './sigv4.mjs';
 
 const MAX_BODY = 64 * 1024;
 const KC_TIMEOUT = 3000;
+const LOCK_STALE_MS = 30000;
+const LOCK_RENEW_MS = 5000;
+const MAX_REFRESH_FAMILY_SESSIONS = 100;
+
+// The lock file is deliberately persistent: unlinking it would let contenders lock
+// different inodes. flock holds the inode until the last copy of the fd closes.
+function acquireStateLock(stateFile) {
+  const lockPath = `${path.resolve(stateFile)}.lock`;
+  if (heldStateFiles.has(lockPath)) throw new Error(`State file already in use: ${stateFile}`);
+  // not 'a+': on musl (Alpine) writing at a position into a file opened to append fails on many file systems
+  const fd = fs.openSync(lockPath, fs.constants.O_RDWR | fs.constants.O_CREAT, 0o600);
+  let timer;
+  let lost = false;
+  let initializing = false;
+  const owner = { id: randomUUID(), hostname: os.hostname(), renewed: Date.now() };
+  try {
+    const result = spawnSync('flock', ['-n', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(`State file already in use: ${stateFile}`);
+    const opened = fs.fstatSync(fd);
+    const named = fs.statSync(lockPath);
+    if (opened.dev !== named.dev || opened.ino !== named.ino) throw new Error(`State file lock lost: ${stateFile}`);
+    const previous = fs.readFileSync(lockPath, 'utf8');
+    if (previous) {
+      let renewed;
+      try { renewed = JSON.parse(previous).renewed; } catch { /* legacy PID lock */ }
+      if (!Number.isFinite(renewed)) renewed = fs.fstatSync(fd).mtimeMs;
+      if (Date.now() - renewed < LOCK_STALE_MS) throw new Error(`State file already in use: ${stateFile}`);
+    }
+    function check() {
+      if (lost) throw new Error(`State file lock lost: ${stateFile}`);
+      try {
+        const stat = fs.statSync(lockPath);
+        const ours = fs.fstatSync(fd);
+        const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        // No look at the time here: while this descriptor is open nobody else gets the lock, so a computer that
+        // slept for an hour still owns it. Only another file or another owner's id means it is lost.
+        if (stat.dev !== ours.dev || stat.ino !== ours.ino || current.id !== owner.id) throw new Error('lost');
+      } catch {
+        lost = true;
+        throw new Error(`State file lock lost: ${stateFile}`);
+      }
+    }
+    function writeOwner() {
+      owner.renewed = Date.now();
+      const data = Buffer.from(text(owner));
+      fs.ftruncateSync(fd, 0);
+      fs.writeSync(fd, data, 0, data.length, 0);
+      fs.fsyncSync(fd);
+    }
+    initializing = true;
+    writeOwner();
+    heldStateFiles.add(lockPath);
+    timer = setInterval(() => {
+      try { check(); writeOwner(); } catch { lost = true; clearInterval(timer); }
+    }, LOCK_RENEW_MS);
+    timer.unref();
+    return {
+      check,
+      close() {
+        clearInterval(timer);
+        try { check(); fs.ftruncateSync(fd, 0); fs.fsyncSync(fd); } catch { /* Never alter a replacement lock. */ }
+        finally { heldStateFiles.delete(lockPath); fs.closeSync(fd); }
+      },
+    };
+  } catch (error) {
+    clearInterval(timer);
+    if (initializing) { try { fs.ftruncateSync(fd, 0); } catch { /* Preserve the original error. */ } }
+    fs.closeSync(fd);
+    throw error;
+  }
+}
 
 function b64(value) {
   return Buffer.from(value).toString('base64url');
@@ -46,7 +123,13 @@ function request(url, options = {}) {
       headers: options.headers || {},
     }, (res) => {
       const chunks = [];
-      res.on('data', (chunk) => chunks.push(chunk));
+      let size = 0;
+      res.on('data', (chunk) => {
+        size += chunk.length;
+        if (options.maxResponse && size > options.maxResponse) req.destroy(new Error('response too large'));
+        else chunks.push(chunk);
+      });
+      res.on('error', reject);
       res.on('end', () => resolve({
         status: res.statusCode,
         headers: res.headers,
@@ -195,6 +278,11 @@ export function createKeyclognito(config) {
   const codeStore = new Map();
   const refreshStore = new Map();
   const stateFile = config.stateFile;
+  const rotation = Boolean(config.refreshTokenRotation);
+  const grace = Number(config.refreshTokenGraceSeconds ?? 0);
+  if (!Number.isInteger(grace) || grace < 0 || grace > 60) throw new Error('refreshTokenGraceSeconds must be an integer from 0 to 60');
+  const stateLock = stateFile ? acquireStateLock(stateFile) : null;
+  try {
   let saved = {};
   if (stateFile) {
     try { saved = JSON.parse(fs.readFileSync(stateFile, 'utf8')); }
@@ -205,35 +293,52 @@ export function createKeyclognito(config) {
   const confirmed = new Set(saved.confirmed || []);
   const verifiedEmails = new Map(saved.verifiedEmails || []);
   let callbackLock = Promise.resolve();
+  let refreshLock = Promise.resolve();
   function saveState() {
     if (!stateFile) return;
+    stateLock.check();
     for (const [id, expiry] of revoked) if (expiry <= clock()) revoked.delete(id);
     for (const [id, session] of refreshStore) if (session.exp <= clock()) refreshStore.delete(id);
     const temp = `${stateFile}.${process.pid}.${randomUUID()}.tmp`;
     try {
-      fs.writeFileSync(temp, text({ revoked: [...revoked], refresh: [...refreshStore], confirmed: [...confirmed], verifiedEmails: [...verifiedEmails] }), { mode: 0o600 });
+      const fd = fs.openSync(temp, 'wx', 0o600);
+      try {
+        fs.writeFileSync(fd, text({ revoked: [...revoked], refresh: [...refreshStore], confirmed: [...confirmed], verifiedEmails: [...verifiedEmails] }));
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      stateLock.check();
       fs.renameSync(temp, stateFile);
+      const dir = fs.openSync(path.dirname(path.resolve(stateFile)), 'r');
+      try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
     } finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
   }
   const triggers = config.triggers || {};
-  const supportedTriggers = new Set(['PreSignUp', 'PostConfirmation', 'PreTokenGeneration', 'PostAuthentication']);
+  const supportedTriggers = new Set(['PreSignUp', 'PostConfirmation', 'PreAuthentication', 'PreTokenGeneration', 'PostAuthentication', 'InboundFederation']);
   const unsupported = Object.keys(triggers).filter((name) => !supportedTriggers.has(name));
-  if (unsupported.length) (config.logger || console).error(`Configured triggers not run: ${unsupported.join(', ')}`);
+  const reasons = { UserMigration: 'password and recovery stay in Keycloak', CustomMessage: 'messages stay in Keycloak', CustomEmailSender: 'messages stay in Keycloak', CustomSMSSender: 'messages stay in Keycloak', DefineAuthChallenge: 'custom challenges require a password or challenge path in Keycloak', CreateAuthChallenge: 'custom challenges require a password or challenge path in Keycloak', VerifyAuthChallengeResponse: 'custom challenges require a password or challenge path in Keycloak' };
+  if (unsupported.length) {
+    const message = `Configured triggers not run: ${unsupported.map((name) => `${name}: ${reasons[name] || 'unknown trigger'}`).join(', ')}`;
+    if (config.strictTriggers) throw new Error(message);
+    (config.logger || console).error(message);
+  }
 
   function attributes(user) {
-    return { ...(user.attributes || {}), sub: user.sub, email: user.email, email_verified: String(Boolean(user.email_verified)) };
+    return { ...(user.attributes || {}), sub: user.sub,
+      ...(user.email ? { email: user.email, email_verified: String(Boolean(user.email_verified)) } : {}) };
   }
   async function trigger(name, source, user, clientId, requestData, responseData = {}) {
     const setting = triggers[name];
     if (!setting) return responseData;
     const url = typeof setting === 'string' ? setting : setting.url;
-    const version = name === 'PreTokenGeneration' && (setting.lambdaVersion || config.lambdaVersion) === 'V2_0' ? '2' : '1';
+    const lambdaVersion = setting.lambdaVersion || config.lambdaVersion;
+    const version = name === 'PreTokenGeneration' && lambdaVersion === 'V3_0' ? '3'
+      : name === 'PreTokenGeneration' && lambdaVersion === 'V2_0' ? '2' : '1';
     const event = { version, region, userPoolId: config.userPoolId, userName: user.username,
       callerContext: { awsSdkVersion: 'aws-sdk-unknown-unknown', clientId }, triggerSource: source,
       request: requestData, response: responseData };
     try {
       const result = await request(url, { method: 'POST', headers: { 'content-type': 'application/json' },
-        body: text(event), timeout: Number(config.triggerTimeoutMs || 5000) });
+        body: text(event), timeout: Math.min(Number(config.triggerTimeoutMs || 5000), 5000), maxResponse: MAX_BODY });
       if (result.status < 200 || result.status >= 300) {
         const error = parseJson(result.body);
         throw new Error(error.errorMessage || error.message || `HTTP ${result.status}`);
@@ -418,15 +523,17 @@ export function createKeyclognito(config) {
   async function issueTokens(user, clientId, source = {}) {
     const issued = clock();
     const idExpiry = issued + Number(config.idTokenTtl || 3600);
-    const refreshExpiry = issued + Number(config.refreshTtl || 2592000);
+    const refreshExpiry = source.refreshExpiry || issued + Number(config.refreshTtl || 2592000);
     const tokenId = randomUUID();
+    const refreshId = randomUUID();
+    const family = source.family || refreshId;
     const common = {
       iss: issuer,
       sub: user.sub,
       iat: issued,
       exp: idExpiry,
       jti: tokenId,
-      origin_jti: tokenId,
+      origin_jti: family,
     };
     const idClaims = {
       ...common,
@@ -434,8 +541,7 @@ export function createKeyclognito(config) {
       token_use: 'id',
       auth_time: source.auth_time || issued,
       'cognito:username': user.username,
-      email: user.email,
-      email_verified: Boolean(user.email_verified),
+      ...(user.email ? { email: user.email, email_verified: Boolean(user.email_verified) } : {}),
     };
     if (user.groups?.length) idClaims['cognito:groups'] = user.groups;
     const accessClaims = {
@@ -447,7 +553,7 @@ export function createKeyclognito(config) {
     };
     if (source.triggerSource) {
       const setting = triggers.PreTokenGeneration;
-      const v2 = setting && (setting.lambdaVersion || config.lambdaVersion) === 'V2_0';
+      const v2 = setting && ['V2_0', 'V3_0'].includes(setting.lambdaVersion || config.lambdaVersion);
       const response = await trigger('PreTokenGeneration', source.triggerSource, user, clientId,
         { userAttributes: attributes(user), groupConfiguration: { groupsToOverride: user.groups || [], iamRolesToOverride: [], preferredRole: null },
           ...(v2 ? { scopes: accessClaims.scope.split(' ') } : {}) });
@@ -464,14 +570,42 @@ export function createKeyclognito(config) {
         overrideGroups(idClaims, accessClaims, details.groupOverrideDetails);
       }
     }
-    const refreshId = randomUUID();
+    const idToken = signJwt(privateKey, jwk, idClaims);
+    const accessToken = signJwt(privateKey, jwk, accessClaims);
+    if (source.refreshToken) decodeRefresh(source.refreshToken);
+    if (source.noRefresh) return { id_token: idToken, access_token: accessToken,
+      expires_in: idExpiry - issued, token_type: 'Bearer' };
     const payload = b64(text({ v: 1, rid: refreshId, exp: refreshExpiry, clientId, user }));
     const mac = createHmac('sha256', refreshSecret).update(payload).digest('base64url');
-    refreshStore.set(refreshId, { ...user, clientId, exp: refreshExpiry });
-    saveState();
+    const now = Date.now();
+    const removable = [];
+    let familySize = 0;
+    if (rotation && source.rotatedId) {
+      for (const [id, session] of refreshStore) {
+        if ((session.family || id) !== family) continue;
+        if (session.exp <= clock() || (session.rotatedAt !== undefined && now >= session.rotatedAt + grace * 1000)) removable.push([id, session]);
+        else familySize++;
+      }
+      // A zero-grace rotation can replace the submitted session immediately.
+      if (grace === 0) { removable.push([source.rotatedId, refreshStore.get(source.rotatedId)]); familySize--; }
+      if (familySize >= MAX_REFRESH_FAMILY_SESSIONS) throw new Error('refresh');
+    }
+    const old = source.rotatedId && refreshStore.get(source.rotatedId);
+    const oldRotatedAt = old?.rotatedAt;
+    try {
+      refreshStore.set(refreshId, { ...user, clientId, exp: refreshExpiry, family });
+      if (old) old.rotatedAt ??= now;
+      for (const [id] of removable) refreshStore.delete(id);
+      saveState();
+    } catch (error) {
+      refreshStore.delete(refreshId);
+      for (const [id, session] of removable) refreshStore.set(id, session);
+      if (old) { if (oldRotatedAt === undefined) delete old.rotatedAt; else old.rotatedAt = oldRotatedAt; }
+      throw error;
+    }
     return {
-      id_token: signJwt(privateKey, jwk, idClaims),
-      access_token: signJwt(privateKey, jwk, accessClaims),
+      id_token: idToken,
+      access_token: accessToken,
       refresh_token: `${payload}.${mac}`,
       expires_in: idExpiry - issued,
       token_type: 'Bearer',
@@ -489,7 +623,8 @@ export function createKeyclognito(config) {
     const payload = parseJson(Buffer.from(parts[0], 'base64url'));
     if (!payload.exp || payload.exp <= clock()) throw new Error('refresh');
     const stored = refreshStore.get(payload.rid);
-    if (!stored || revoked.has(payload.rid)) throw new Error('refresh');
+    if (!stored || revoked.has(payload.rid) || revoked.has(stored.family || payload.rid)) throw new Error('refresh');
+    if (rotation && stored.rotatedAt !== undefined && Date.now() >= stored.rotatedAt + grace * 1000) throw new Error('refresh');
     return { payload, stored };
   }
 
@@ -520,8 +655,9 @@ export function createKeyclognito(config) {
   }
 
   async function refreshTokens(token, clientId) {
-    const { stored } = decodeRefresh(token);
+    const { stored, payload } = decodeRefresh(token);
     if (!clientId || stored.clientId !== clientId) throw new Error('refresh');
+    const { clientId: storedClientId, exp, family, rotatedAt, ...user } = stored;
     if (config.keycloakAdminClientId) {
       const userResponse = await adminRequest(`/users/${encodeURIComponent(stored.sub)}`);
       const keycloakUser = parseJson(userResponse.body);
@@ -531,12 +667,22 @@ export function createKeyclognito(config) {
       const groupResponse = await adminRequest(
         `/users/${encodeURIComponent(stored.sub)}/groups`,
       );
-      stored.groups = parseJson(groupResponse.body)
+      user.groups = parseJson(groupResponse.body)
         .map((group) => group.path || group.name)
         .filter(Boolean)
         .map((group) => group.replace(/^\//, ''));
     }
-    return issueTokens(stored, clientId, { triggerSource: 'TokenGeneration_RefreshTokens' });
+    return issueTokens(user, clientId, { triggerSource: 'TokenGeneration_RefreshTokens', refreshToken: token, noRefresh: !rotation,
+      family: stored.family || payload.rid,
+      ...(rotation ? { refreshExpiry: stored.exp, rotatedId: payload.rid } : {}) });
+  }
+
+  async function lockedRefresh(token, clientId) {
+    const previous = refreshLock;
+    let unlock;
+    refreshLock = new Promise((resolve) => { unlock = resolve; });
+    await previous;
+    try { return await refreshTokens(token, clientId); } finally { unlock(); }
   }
 
   async function readBody(req) {
@@ -554,7 +700,7 @@ export function createKeyclognito(config) {
     const grant = form.get('grant_type');
     if (grant === 'refresh_token') {
       try {
-        send(res, 200, await refreshTokens(form.get('refresh_token'), form.get('client_id')));
+        send(res, 200, await lockedRefresh(form.get('refresh_token'), form.get('client_id')));
       } catch (error) {
         if (error.code === 'lambda') sendError(res, 'UserLambdaValidationException', error.message);
         else sendError(res, 'NotAuthorizedException', 'Invalid refresh token');
@@ -776,16 +922,21 @@ export function createKeyclognito(config) {
           sendError(res, 'NotAuthorizedException', passwordMessage(config));
           return;
         }
+        if (rotation && operation === 'InitiateAuth') {
+          sendError(res, 'InvalidParameterException', 'REFRESH_TOKEN_AUTH is unavailable when refresh token rotation is enabled');
+          return;
+        }
         const refresh = operation === 'InitiateAuth'
           ? data.AuthParameters?.REFRESH_TOKEN
           : data.RefreshToken;
-        const result = await refreshTokens(refresh, data.ClientId || data.ClientMetadata?.client_id);
+        const result = await lockedRefresh(refresh, data.ClientId || data.ClientMetadata?.client_id);
         send(res, 200, { AuthenticationResult: cognitoTokens(result) });
         return;
       }
       if (operation === 'RevokeToken') {
         const decoded = decodeRefresh(data.Token);
-        revoked.set(decoded.payload.rid, decoded.payload.exp);
+        if (data.ClientId && decoded.stored.clientId !== data.ClientId) throw new Error('refresh');
+        revoked.set(decoded.stored.family || decoded.payload.rid, decoded.payload.exp);
         saveState();
         send(res, 200, {});
         return;
@@ -950,6 +1101,7 @@ export function createKeyclognito(config) {
       challenge,
       keycloakVerifier,
       brokered: Boolean(hintedAlias),
+      provider,
       exp: Date.now() + 60000,
     });
     res.writeHead(302, { location: target.toString() });
@@ -980,8 +1132,9 @@ export function createKeyclognito(config) {
       sendError(res, 'invalid_grant', 'Code exchange failed');
       return;
     }
-    const keycloakToken = parseJson(response.body).id_token;
-    const claims = await verifyOidc(keycloakToken);
+    const tokenResponse = parseJson(response.body);
+    const claims = await verifyOidc(tokenResponse.id_token);
+    pending.inbound = { tokenResponse, idToken: claims, userInfo: {} };
     await finishSignIn(pending, hostedUser(claims, claims.groups || claims['cognito:groups'] || []), claims.auth_time || clock(), res);
   }
 
@@ -1000,6 +1153,16 @@ export function createKeyclognito(config) {
     callbackLock = new Promise((resolve) => { unlock = resolve; });
     await previous;
     try {
+      if (pending.brokered && triggers.InboundFederation) {
+        const mapped = await trigger('InboundFederation', 'InboundFederation_ExternalProvider', user, pending.clientId,
+          { providerName: pending.provider, providerType: 'OIDC', attributes: pending.inbound }, { userAttributesToMap: {} });
+        const values = mapped.userAttributesToMap;
+        if (values && typeof values === 'object' && !Array.isArray(values) && Object.keys(values).length) {
+          user.attributes = Object.fromEntries(Object.entries(values).filter(([k, v]) => !RESERVED_CLAIMS.has(k) && typeof v === 'string'));
+          user.email = user.attributes.email || '';
+          user.email_verified = user.attributes.email_verified === 'true';
+        }
+      }
       const first = pending.brokered && !confirmed.has(user.sub);
       if (user.email && verifiedEmails.get(user.sub) === user.email) user.email_verified = true;
       if (first) {
@@ -1008,13 +1171,16 @@ export function createKeyclognito(config) {
           { autoConfirmUser: false, autoVerifyEmail: false, autoVerifyPhone: false });
         if (response.autoVerifyEmail && user.email) { user.email_verified = true; verifiedEmails.set(user.sub, user.email); }
       }
-      await trigger('PostAuthentication', 'PostAuthentication_Authentication', user, pending.clientId,
-        { userAttributes: attributes(user), newDeviceUsed: false }, {});
       if (first) {
         await trigger('PostConfirmation', 'PostConfirmation_ConfirmSignUp', user, pending.clientId,
           { userAttributes: attributes(user) }, {});
         confirmed.add(user.sub);
         saveState();
+      } else {
+        await trigger('PreAuthentication', 'PreAuthentication_Authentication', user, pending.clientId,
+          { userAttributes: attributes(user), validationData: null, userNotFound: false }, {});
+        await trigger('PostAuthentication', 'PostAuthentication_Authentication', user, pending.clientId,
+          { userAttributes: attributes(user), newDeviceUsed: false }, {});
       }
     } catch (error) {
       if (error.code !== 'lambda') throw error;
@@ -1125,11 +1291,17 @@ export function createKeyclognito(config) {
   }
 
   function close() {
+    if (stateLock && !closed) { closed = true; stateLock.close(); }
     const current = clock();
     for (const [id, expiry] of revoked) {
       if (expiry <= current) revoked.delete(id);
     }
   }
 
+  let closed = false;
   return { handler, close };
+  } catch (error) {
+    stateLock?.close();
+    throw error;
+  }
 }

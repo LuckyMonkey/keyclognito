@@ -64,6 +64,8 @@ const config = {
   trust,
   region: process.env.KCG_REGION || 'us-east-1',
   idTokenTtl: process.env.KCG_ID_TOKEN_TTL || 3600,
+  refreshTokenRotation: process.env.KCG_REFRESH_ROTATION === '1',
+  refreshTokenGraceSeconds: Number(process.env.KCG_REFRESH_GRACE_SECONDS || 0),
   refreshTtl: process.env.KCG_REFRESH_TTL || 2592000,
   keycloakIssuer: required('KCG_KEYCLOAK_ISSUER'),
   keycloakClientId: required('KCG_KEYCLOAK_CLIENT_ID'),
@@ -77,7 +79,8 @@ const config = {
   fridgeProvider: process.env.KCG_FRIDGE_PROVIDER || 'Fridge',
   idpHints: jsonSetting('KCG_IDP_HINTS', {}),
   idpIdentifiers: jsonSetting('KCG_IDP_IDENTIFIERS', {}),
-  triggers: Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('KCG_TRIGGER_') && !['KCG_TRIGGER_TIMEOUT_MS', 'KCG_TRIGGER_LAMBDA_VERSION'].includes(key)).map(([key, value]) => [key.slice(12), value])),
+  triggers: Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('KCG_TRIGGER_') && !['KCG_TRIGGER_TIMEOUT_MS', 'KCG_TRIGGER_LAMBDA_VERSION', 'KCG_TRIGGER_STRICT'].includes(key)).map(([key, value]) => [key.slice(12), value])),
+  strictTriggers: process.env.KCG_TRIGGER_STRICT === '1',
   triggerTimeoutMs: Number(process.env.KCG_TRIGGER_TIMEOUT_MS || 5000),
   lambdaVersion: process.env.KCG_TRIGGER_LAMBDA_VERSION,
   stateFile: process.env.KCG_STATE_FILE,
@@ -91,7 +94,9 @@ const server = http.createServer((req, res) => app.handler(req, res));
 const port = Number(process.env.KCG_PORT || 9229);
 
 server.listen(port, '0.0.0.0', () => console.error(`keyclognito listening on ${port}`));
-process.on('SIGTERM', () => {
+function shutdown() {
   app.close();
   server.close();
-});
+}
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);
