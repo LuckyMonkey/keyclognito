@@ -204,6 +204,9 @@ export function createKeyclognito(config) {
   const codeStore = new Map();
   const refreshStore = new Map();
   const stateFile = config.stateFile;
+  const rotation = Boolean(config.refreshTokenRotation);
+  const grace = Number(config.refreshTokenGraceSeconds ?? 0);
+  if (!Number.isInteger(grace) || grace < 0 || grace > 60) throw new Error('refreshTokenGraceSeconds must be an integer from 0 to 60');
   let lockPath;
   if (stateFile) {
     lockPath = `${path.resolve(stateFile)}.lock`;
@@ -237,9 +240,6 @@ export function createKeyclognito(config) {
   const verifiedEmails = new Map(saved.verifiedEmails || []);
   let callbackLock = Promise.resolve();
   let refreshLock = Promise.resolve();
-  const rotation = Boolean(config.refreshTokenRotation);
-  const grace = Number(config.refreshTokenGraceSeconds || 0);
-  if (!Number.isInteger(grace) || grace < 0 || grace > 60) throw new Error('refreshTokenGraceSeconds must be an integer from 0 to 60');
   function saveState() {
     if (!stateFile) return;
     for (const [id, expiry] of revoked) if (expiry <= clock()) revoked.delete(id);
@@ -267,7 +267,8 @@ export function createKeyclognito(config) {
   }
 
   function attributes(user) {
-    return { ...(user.attributes || {}), sub: user.sub, email: user.email, email_verified: String(Boolean(user.email_verified)) };
+    return { ...(user.attributes || {}), sub: user.sub,
+      ...(user.email ? { email: user.email, email_verified: String(Boolean(user.email_verified)) } : {}) };
   }
   async function trigger(name, source, user, clientId, requestData, responseData = {}) {
     const setting = triggers[name];
@@ -482,8 +483,7 @@ export function createKeyclognito(config) {
       token_use: 'id',
       auth_time: source.auth_time || issued,
       'cognito:username': user.username,
-      email: user.email,
-      email_verified: Boolean(user.email_verified),
+      ...(user.email ? { email: user.email, email_verified: Boolean(user.email_verified) } : {}),
     };
     if (user.groups?.length) idClaims['cognito:groups'] = user.groups;
     const accessClaims = {
@@ -1072,7 +1072,7 @@ export function createKeyclognito(config) {
           { providerName: pending.provider, providerType: 'OIDC', attributes: pending.inbound }, { userAttributesToMap: {} });
         const values = mapped.userAttributesToMap;
         if (values && typeof values === 'object' && !Array.isArray(values) && Object.keys(values).length) {
-          user.attributes = Object.fromEntries(Object.entries(values).filter(([k, v]) => k !== 'sub' && typeof v === 'string'));
+          user.attributes = Object.fromEntries(Object.entries(values).filter(([k, v]) => !RESERVED_CLAIMS.has(k) && typeof v === 'string'));
           user.email = user.attributes.email || '';
           user.email_verified = user.attributes.email_verified === 'true';
         }
