@@ -5,3 +5,5 @@ import './triggers.test.mjs';
 import './round04.test.mjs';
 
 import './lock.test.mjs';
+
+import './rotation.test.mjs';

@@ -23,6 +23,7 @@ const MAX_BODY = 64 * 1024;
 const KC_TIMEOUT = 3000;
 const LOCK_STALE_MS = 30000;
 const LOCK_RENEW_MS = 5000;
+const MAX_REFRESH_FAMILY_SESSIONS = 100;
 
 // The lock file is deliberately persistent: unlinking it would let contenders lock
 // different inodes. flock holds the inode until the last copy of the fd closes.
@@ -522,13 +523,15 @@ export function createKeyclognito(config) {
     const idExpiry = issued + Number(config.idTokenTtl || 3600);
     const refreshExpiry = source.refreshExpiry || issued + Number(config.refreshTtl || 2592000);
     const tokenId = randomUUID();
+    const refreshId = randomUUID();
+    const family = source.family || refreshId;
     const common = {
       iss: issuer,
       sub: user.sub,
       iat: issued,
       exp: idExpiry,
       jti: tokenId,
-      origin_jti: tokenId,
+      origin_jti: family,
     };
     const idClaims = {
       ...common,
@@ -565,16 +568,42 @@ export function createKeyclognito(config) {
         overrideGroups(idClaims, accessClaims, details.groupOverrideDetails);
       }
     }
-    const refreshId = randomUUID();
+    const idToken = signJwt(privateKey, jwk, idClaims);
+    const accessToken = signJwt(privateKey, jwk, accessClaims);
+    if (source.refreshToken) decodeRefresh(source.refreshToken);
+    if (source.noRefresh) return { id_token: idToken, access_token: accessToken,
+      expires_in: idExpiry - issued, token_type: 'Bearer' };
     const payload = b64(text({ v: 1, rid: refreshId, exp: refreshExpiry, clientId, user }));
     const mac = createHmac('sha256', refreshSecret).update(payload).digest('base64url');
-    const family = source.family || refreshId;
-    refreshStore.set(refreshId, { ...user, clientId, exp: refreshExpiry, family });
-    if (source.rotatedId) refreshStore.get(source.rotatedId).rotatedAt ??= Date.now();
-    saveState();
+    const now = Date.now();
+    const removable = [];
+    let familySize = 0;
+    if (rotation && source.rotatedId) {
+      for (const [id, session] of refreshStore) {
+        if ((session.family || id) !== family) continue;
+        if (session.exp <= clock() || (session.rotatedAt !== undefined && now >= session.rotatedAt + grace * 1000)) removable.push([id, session]);
+        else familySize++;
+      }
+      // A zero-grace rotation can replace the submitted session immediately.
+      if (grace === 0) { removable.push([source.rotatedId, refreshStore.get(source.rotatedId)]); familySize--; }
+      if (familySize >= MAX_REFRESH_FAMILY_SESSIONS) throw new Error('refresh');
+    }
+    const old = source.rotatedId && refreshStore.get(source.rotatedId);
+    const oldRotatedAt = old?.rotatedAt;
+    try {
+      refreshStore.set(refreshId, { ...user, clientId, exp: refreshExpiry, family });
+      if (old) old.rotatedAt ??= now;
+      for (const [id] of removable) refreshStore.delete(id);
+      saveState();
+    } catch (error) {
+      refreshStore.delete(refreshId);
+      for (const [id, session] of removable) refreshStore.set(id, session);
+      if (old) { if (oldRotatedAt === undefined) delete old.rotatedAt; else old.rotatedAt = oldRotatedAt; }
+      throw error;
+    }
     return {
-      id_token: signJwt(privateKey, jwk, idClaims),
-      access_token: signJwt(privateKey, jwk, accessClaims),
+      id_token: idToken,
+      access_token: accessToken,
       refresh_token: `${payload}.${mac}`,
       expires_in: idExpiry - issued,
       token_type: 'Bearer',
@@ -626,6 +655,7 @@ export function createKeyclognito(config) {
   async function refreshTokens(token, clientId) {
     const { stored, payload } = decodeRefresh(token);
     if (!clientId || stored.clientId !== clientId) throw new Error('refresh');
+    const { clientId: storedClientId, exp, family, rotatedAt, ...user } = stored;
     if (config.keycloakAdminClientId) {
       const userResponse = await adminRequest(`/users/${encodeURIComponent(stored.sub)}`);
       const keycloakUser = parseJson(userResponse.body);
@@ -635,13 +665,14 @@ export function createKeyclognito(config) {
       const groupResponse = await adminRequest(
         `/users/${encodeURIComponent(stored.sub)}/groups`,
       );
-      stored.groups = parseJson(groupResponse.body)
+      user.groups = parseJson(groupResponse.body)
         .map((group) => group.path || group.name)
         .filter(Boolean)
         .map((group) => group.replace(/^\//, ''));
     }
-    return issueTokens(stored, clientId, { triggerSource: 'TokenGeneration_RefreshTokens',
-      ...(rotation ? { family: stored.family || payload.rid, refreshExpiry: stored.exp, rotatedId: payload.rid } : {}) });
+    return issueTokens(user, clientId, { triggerSource: 'TokenGeneration_RefreshTokens', refreshToken: token, noRefresh: !rotation,
+      family: stored.family || payload.rid,
+      ...(rotation ? { refreshExpiry: stored.exp, rotatedId: payload.rid } : {}) });
   }
 
   async function lockedRefresh(token, clientId) {

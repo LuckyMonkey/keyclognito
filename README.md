@@ -83,6 +83,7 @@ Token claims match Cognito's:
 | `KCG_IDP_HINTS` | JSON object mapping Cognito provider names to Keycloak broker aliases, for example `{"Google":"google"}`. |
 | `KCG_IDP_IDENTIFIERS` | JSON object mapping `idp_identifier` values to configured Cognito provider names, e.g. `{"example.com":"Google"}`. |
 | `KCG_STATE_FILE` | Writable JSON state file for refresh sessions, revocations and first-seen brokered users. Set this for restart persistence. |
+| `KCG_REFRESH_ROTATION`, `KCG_REFRESH_GRACE_SECONDS` | Set rotation to `1` to issue a new refresh token on refresh; the old token remains valid for the configured retry grace period (0–60 seconds, default 0). |
 | `KCG_TRIGGER_<NAME>` | Invoke URL for a trigger, e.g. `KCG_TRIGGER_PreSignUp=http://pre-sign-up:8080/invoke`. |
 | `KCG_TRIGGER_TIMEOUT_MS`, `KCG_TRIGGER_LAMBDA_VERSION` | Per-invocation timeout in milliseconds (default 5000); `V2_0` selects V2 pre-token events. |
 | `KCG_TRIGGER_STRICT` | Set to `1` to reject unsupported configured triggers at startup. |
@@ -139,6 +140,7 @@ Without a state file, the registry is in memory and is lost on restart.
 - Signing keys, client secrets and refresh secrets are read from files and never printed or logged.
 - **Refresh tokens** are opaque, MAC'd (HMAC-SHA256), expiring and revocable; sessions and revocations persist when `KCG_STATE_FILE` is configured. With an admin client configured,
   refreshing re-checks that the Keycloak user is still enabled and re-reads their groups.
+  Rotation preserves the original session expiration. A family holds at most 100 refresh sessions; if all slots are occupied by valid tokens, further refreshes are refused until a rotated token's grace period ends. Existing tokens remain valid until then. Revocation ends the family.
 - **Admin operations** require SigV4 from a configured credential (constant-time compare, ±5 minutes clock skew).
   Unsigned admin calls are refused.
 - **Proxy-mode headers** count only with the proxy secret.
