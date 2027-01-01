@@ -30,7 +30,8 @@ const MAX_REFRESH_FAMILY_SESSIONS = 100;
 function acquireStateLock(stateFile) {
   const lockPath = `${path.resolve(stateFile)}.lock`;
   if (heldStateFiles.has(lockPath)) throw new Error(`State file already in use: ${stateFile}`);
-  const fd = fs.openSync(lockPath, 'a+', 0o600);
+  // not 'a+': on musl (Alpine) writing at a position into a file opened to append fails on many file systems
+  const fd = fs.openSync(lockPath, fs.constants.O_RDWR | fs.constants.O_CREAT, 0o600);
   let timer;
   let lost = false;
   let initializing = false;
@@ -55,8 +56,9 @@ function acquireStateLock(stateFile) {
         const stat = fs.statSync(lockPath);
         const ours = fs.fstatSync(fd);
         const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
-        if (stat.dev !== ours.dev || stat.ino !== ours.ino || current.id !== owner.id ||
-            !Number.isFinite(current.renewed) || Date.now() - current.renewed >= LOCK_STALE_MS) throw new Error('lost');
+        // No look at the time here: while this descriptor is open nobody else gets the lock, so a computer that
+        // slept for an hour still owns it. Only another file or another owner's id means it is lost.
+        if (stat.dev !== ours.dev || stat.ino !== ours.ino || current.id !== owner.id) throw new Error('lost');
       } catch {
         lost = true;
         throw new Error(`State file lock lost: ${stateFile}`);
