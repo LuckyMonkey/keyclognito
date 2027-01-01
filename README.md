@@ -7,7 +7,7 @@ changes. Their ID tokens, refresh tokens, JWKS and the `cognito-idp` calls they 
 - One small service. Point the app's Cognito endpoint and issuer at it.
 - Keycloak stays the identity provider. Passwords and MFA happen on Keycloak's own pages and never reach the app.
 
-> Status: 0.3 in development. Not affiliated with Amazon Web Services or the Keycloak project. "Cognito" names the
+> Status: 0.4 in development. Not affiliated with Amazon Web Services or the Keycloak project. "Cognito" names the
 > API shape it is compatible with.
 
 ## Why
@@ -33,7 +33,7 @@ There are two ways to establish who the user is:
   Keycloak) passes identity headers. They are trusted **only** together with a shared proxy secret header, which is
   compared in constant time. Without the secret, headers are ignored.
 
-## Supported Cognito surface (0.3)
+## Supported Cognito surface (0.4)
 
 | Cognito | Keyclognito |
 |---|---|
@@ -45,7 +45,7 @@ There are two ways to establish who the user is:
 | `AdminDeleteUser` | off by default (`NotAuthorizedException`: users are managed in Keycloak). With `KCG_ALLOW_ADMIN_DELETE_USER=1` it deletes the Keycloak user and ends the user's sessions: for development realms, where an app's own tooling clears its test users |
 | anything else | `UnsupportedOperationException` naming the operation |
 
-### Continue with Fridge in Matt's apps
+### Continue with Fridge
 
 Keyclognito treats `Fridge` as the Cognito identity-provider name for the normal Keycloak login. In the app's
 CognitoStack configuration, include the desired configured providers in the pool client's provider list and include
@@ -85,11 +85,12 @@ Token claims match Cognito's:
 | `KCG_STATE_FILE` | Writable JSON state file for refresh sessions, revocations and first-seen brokered users. Set this for restart persistence. |
 | `KCG_REFRESH_ROTATION`, `KCG_REFRESH_GRACE_SECONDS` | Set rotation to `1` to issue a new refresh token on refresh; the old token remains valid for the configured retry grace period (0–60 seconds, default 0). |
 | `KCG_TRIGGER_<NAME>` | Invoke URL for a trigger, e.g. `KCG_TRIGGER_PreSignUp=http://pre-sign-up:8080/invoke`. |
-| `KCG_TRIGGER_TIMEOUT_MS`, `KCG_TRIGGER_LAMBDA_VERSION` | Per-invocation timeout in milliseconds (default 5000); `V2_0` selects V2 pre-token events. |
+| `KCG_TRIGGER_TIMEOUT_MS`, `KCG_TRIGGER_LAMBDA_VERSION` | Per-invocation timeout in milliseconds (default and maximum 5000); `V2_0` or `V3_0` selects the pre-token event version (default V1). |
 | `KCG_TRIGGER_STRICT` | Set to `1` to reject unsupported configured triggers at startup. |
 | `KCG_PASSWORD_MESSAGE` | Message returned by every refused password/MFA-family operation (default `This app signs in with Fridge. Use Continue with Fridge.`). |
 | `KCG_PROXY_SECRET_FILE`, `KCG_PROXY_HEADERS` | Proxy mode only: the shared secret, and header names `id,user,email,groups`. |
 | `KCG_PROXY_SIGN_IN` | Off by default. JSON, gateway user name to Keycloak username, e.g. `{"owner":"ada"}`. The hosted sign-in through the Fridge provider then completes without Keycloak's page for a browser that the gateway has already signed in. Needs `KCG_PROXY_SECRET_FILE` and the admin client; works with `KCG_TRUST=oidc`. The gateway must set the secret and identity headers itself, and strip any that a browser sends. Anyone not in the list, and `prompt=login`, gets Keycloak's page. |
+| `KCG_PORT` | Listener port (default 9229). |
 | `KCG_REGION` | Region in tokens and SigV4 scope (default `us-east-1`). |
 | `KCG_ID_TOKEN_TTL`, `KCG_REFRESH_TTL` | Seconds (defaults 3600 and 2592000). |
 
@@ -114,33 +115,59 @@ stateFile: '/var/lib/keyclognito/state.json',
 idpIdentifiers: { 'example.com': 'Google' },
 ```
 
-`PreSignUp` receives token-derived user attributes on the first brokered hosted login observed by Keyclognito;
-`autoVerifyEmail` marks that address verified in Keyclognito state. Brokered Keycloak users are already confirmed,
-so `autoConfirmUser` has no separate Keycloak operation. On the first brokered login `PostConfirmation` follows
-`PreSignUp`; on later brokered logins `PreAuthentication` precedes `PostAuthentication`. `PreTokenGeneration` sees user attributes and group configuration
-on hosted authorization-code redemption and refresh; its V1 ID-claim and group overrides, or V2 ID/access claim,
-group and scope overrides, affect the signed tokens. Trigger failures produce `UserLambdaValidationException` on
-token APIs or an `invalid_request` redirect with the trigger error description on hosted sign-in.
+| Trigger | Runs? | Why / when |
+|---|---|---|
+| `InboundFederation` | Yes | On brokered hosted sign-in, before other triggers; maps returned string attributes. A nonempty mapping replaces the mapped attributes; if it omits email, the user has no email. Reserved claims, including `sub`, cannot be mapped. |
+| `PreSignUp` | Yes | On the first brokered hosted login observed in state; Keycloak has already provisioned the user. |
+| `PostConfirmation` | Yes | After `PreSignUp` on that first observed brokered login. |
+| `PreAuthentication` | Yes | On hosted sign-in other than a first observed brokered login. |
+| `PostAuthentication` | Yes | After `PreAuthentication` on those hosted sign-ins. |
+| `PreTokenGeneration` | Yes | On hosted authorization-code redemption and refresh, to customize tokens. |
+| `UserMigration` | No | Password and recovery stay in Keycloak. |
+| `CustomMessage`, `CustomEmailSender`, `CustomSMSSender` | No | Messages stay in Keycloak. |
+| `DefineAuthChallenge`, `CreateAuthChallenge`, `VerifyAuthChallengeResponse` | No | Custom challenges require a password or challenge path in Keycloak. |
 
-Other trigger names are accepted but do not run and are listed with their reasons in a startup log line. Set
-`strictTriggers: true` (or `KCG_TRIGGER_STRICT=1`) to refuse them at startup. `/exchange` does not run
-hosted-UI triggers. Keycloak does not expose first-broker-login status to this service: first login means the first
-brokered login **observed by this state file**, not necessarily user creation in Keycloak. The Keycloak login and
-user provisioning have already happened when `PreSignUp` runs. Trigger email verification is local to Keyclognito,
-not written to Keycloak. Persist the state file on a private, writable volume; it contains identity attributes and
-refresh session data. Use one Keyclognito instance per state file. The persistent `.lock` file uses `flock`
-(the util-linux command must be installed) and requires a shared filesystem that supports advisory flock locks.
-Its random owner ID, hostname and renewal time identify the lease; renewal is every 5 seconds and a lease is
-stale after 30 seconds. After a crash, wait for the lease to become stale before restarting. Do not remove or
-replace the lock file while an instance is running. This is not a distributed database.
-Without a state file, the registry is in memory and is lost on restart.
+`PreSignUp` receives token-derived attributes. `autoVerifyEmail` marks the address verified in Keyclognito state;
+`autoConfirmUser` has no separate Keycloak operation. The first brokered login is the first one **observed by this
+state file**, not necessarily user creation in Keycloak. Email verification is local to Keyclognito, not written to
+Keycloak. `/exchange` does not run these triggers.
+
+V1 pre-token events support ID-claim and group overrides. V2 and V3 use the same user-event shape, supporting ID
+and access claims, groups and scopes; select V3 with `lambdaVersion: 'V3_0'` or `KCG_TRIGGER_LAMBDA_VERSION=V3_0`.
+Cognito also uses V3 for machine-to-machine tokens, but Keyclognito does not implement that token flow. See
+[Pre token generation Lambda trigger](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-lambda-pre-token-generation.html).
+Reserved token claims cannot be changed or suppressed. Trigger calls use a maximum five-second timeout, reject
+redirects and responses over 64 KiB, and require a JSON object response. Failures produce
+`UserLambdaValidationException` on token APIs or an `invalid_request` redirect on hosted sign-in.
+
+Other trigger names are logged at startup with their reasons. Set `strictTriggers: true` (or
+`KCG_TRIGGER_STRICT=1`) to reject unsupported or unknown configured triggers at startup.
+
+Persist the state file on a private, writable volume; it contains identity attributes and refresh session data.
+Use one Keyclognito instance per state file. Writes use a temporary file, sync and atomic rename. The persistent
+`.lock` file uses `flock` (the util-linux command must be installed) and requires a shared filesystem that supports
+advisory flock locks. Its random owner ID, hostname and renewal time identify the lease; renewal is every 5 seconds
+and a lease is stale after 30 seconds. After a crash, wait for the lease to become stale before restarting. A lost
+lock prevents further state writes; the server releases its lock on SIGTERM or SIGINT. Do not remove or replace the
+lock file while an instance is running. This is not a distributed database. Without a state file, the registry is
+in memory and is lost on restart.
+
+### Refresh token rotation
+
+Rotation is off by default. With `KCG_REFRESH_ROTATION=1`, refresh through the token endpoint or
+`GetTokensFromRefreshToken` returns a new refresh token. The previous token can be reused during the configured
+0–60 second grace period, measured from its first successful rotation; after that it is refused. Concurrent refreshes
+are serialized, and a failed pre-token trigger does not consume the token. Rotation preserves the family's original
+expiration. `InitiateAuth` with `REFRESH_TOKEN_AUTH` or `REFRESH_TOKEN` is refused while rotation is enabled;
+use `GetTokensFromRefreshToken` instead. `RevokeToken` revokes the family. State survives restart only with
+`KCG_STATE_FILE`. A family holds at most 100 refresh sessions; if all slots are occupied by valid tokens, further
+refreshes are refused until a rotated token's grace period ends.
 
 ## Security model
 
 - Signing keys, client secrets and refresh secrets are read from files and never printed or logged.
 - **Refresh tokens** are opaque, MAC'd (HMAC-SHA256), expiring and revocable; sessions and revocations persist when `KCG_STATE_FILE` is configured. With an admin client configured,
   refreshing re-checks that the Keycloak user is still enabled and re-reads their groups.
-  Rotation preserves the original session expiration. A family holds at most 100 refresh sessions; if all slots are occupied by valid tokens, further refreshes are refused until a rotated token's grace period ends. Existing tokens remain valid until then. Revocation ends the family.
 - **Admin operations** require SigV4 from a configured credential (constant-time compare, ±5 minutes clock skew).
   Unsigned admin calls are refused.
 - **Proxy-mode headers** count only with the proxy secret.
