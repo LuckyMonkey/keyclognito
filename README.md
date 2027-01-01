@@ -125,7 +125,11 @@ hosted-UI triggers. Keycloak does not expose first-broker-login status to this s
 brokered login **observed by this state file**, not necessarily user creation in Keycloak. The Keycloak login and
 user provisioning have already happened when `PreSignUp` runs. Trigger email verification is local to Keyclognito,
 not written to Keycloak. Persist the state file on a private, writable volume; it contains identity attributes and
-refresh session data. Use one Keyclognito instance per state file: the JSON file is not a distributed lock or database.
+refresh session data. Use one Keyclognito instance per state file. The persistent `.lock` file uses `flock`
+(the util-linux command must be installed) and requires a shared filesystem that supports advisory flock locks.
+Its random owner ID, hostname and renewal time identify the lease; renewal is every 5 seconds and a lease is
+stale after 30 seconds. After a crash, wait for the lease to become stale before restarting. Do not remove or
+replace the lock file while an instance is running. This is not a distributed database.
 Without a state file, the registry is in memory and is lost on restart.
 
 ## Security model

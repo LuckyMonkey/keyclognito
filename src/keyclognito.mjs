@@ -13,12 +13,83 @@ import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
+import os from 'node:os';
+import { spawnSync } from 'node:child_process';
 
 const heldStateFiles = new Set();
 import { verifySigV4 } from './sigv4.mjs';
 
 const MAX_BODY = 64 * 1024;
 const KC_TIMEOUT = 3000;
+const LOCK_STALE_MS = 30000;
+const LOCK_RENEW_MS = 5000;
+
+// The lock file is deliberately persistent: unlinking it would let contenders lock
+// different inodes. flock holds the inode until the last copy of the fd closes.
+function acquireStateLock(stateFile) {
+  const lockPath = `${path.resolve(stateFile)}.lock`;
+  if (heldStateFiles.has(lockPath)) throw new Error(`State file already in use: ${stateFile}`);
+  const fd = fs.openSync(lockPath, 'a+', 0o600);
+  let timer;
+  let lost = false;
+  let initializing = false;
+  const owner = { id: randomUUID(), hostname: os.hostname(), renewed: Date.now() };
+  try {
+    const result = spawnSync('flock', ['-n', '3'], { stdio: ['ignore', 'ignore', 'ignore', fd] });
+    if (result.error) throw result.error;
+    if (result.status !== 0) throw new Error(`State file already in use: ${stateFile}`);
+    const opened = fs.fstatSync(fd);
+    const named = fs.statSync(lockPath);
+    if (opened.dev !== named.dev || opened.ino !== named.ino) throw new Error(`State file lock lost: ${stateFile}`);
+    const previous = fs.readFileSync(lockPath, 'utf8');
+    if (previous) {
+      let renewed;
+      try { renewed = JSON.parse(previous).renewed; } catch { /* legacy PID lock */ }
+      if (!Number.isFinite(renewed)) renewed = fs.fstatSync(fd).mtimeMs;
+      if (Date.now() - renewed < LOCK_STALE_MS) throw new Error(`State file already in use: ${stateFile}`);
+    }
+    function check() {
+      if (lost) throw new Error(`State file lock lost: ${stateFile}`);
+      try {
+        const stat = fs.statSync(lockPath);
+        const ours = fs.fstatSync(fd);
+        const current = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        if (stat.dev !== ours.dev || stat.ino !== ours.ino || current.id !== owner.id ||
+            !Number.isFinite(current.renewed) || Date.now() - current.renewed >= LOCK_STALE_MS) throw new Error('lost');
+      } catch {
+        lost = true;
+        throw new Error(`State file lock lost: ${stateFile}`);
+      }
+    }
+    function writeOwner() {
+      owner.renewed = Date.now();
+      const data = Buffer.from(text(owner));
+      fs.ftruncateSync(fd, 0);
+      fs.writeSync(fd, data, 0, data.length, 0);
+      fs.fsyncSync(fd);
+    }
+    initializing = true;
+    writeOwner();
+    heldStateFiles.add(lockPath);
+    timer = setInterval(() => {
+      try { check(); writeOwner(); } catch { lost = true; clearInterval(timer); }
+    }, LOCK_RENEW_MS);
+    timer.unref();
+    return {
+      check,
+      close() {
+        clearInterval(timer);
+        try { check(); fs.ftruncateSync(fd, 0); fs.fsyncSync(fd); } catch { /* Never alter a replacement lock. */ }
+        finally { heldStateFiles.delete(lockPath); fs.closeSync(fd); }
+      },
+    };
+  } catch (error) {
+    clearInterval(timer);
+    if (initializing) { try { fs.ftruncateSync(fd, 0); } catch { /* Preserve the original error. */ } }
+    fs.closeSync(fd);
+    throw error;
+  }
+}
 
 function b64(value) {
   return Buffer.from(value).toString('base64url');
@@ -207,32 +278,12 @@ export function createKeyclognito(config) {
   const rotation = Boolean(config.refreshTokenRotation);
   const grace = Number(config.refreshTokenGraceSeconds ?? 0);
   if (!Number.isInteger(grace) || grace < 0 || grace > 60) throw new Error('refreshTokenGraceSeconds must be an integer from 0 to 60');
-  let lockPath;
-  if (stateFile) {
-    lockPath = `${path.resolve(stateFile)}.lock`;
-    if (heldStateFiles.has(lockPath)) throw new Error(`State file already in use: ${stateFile}`);
-    for (;;) {
-      try {
-        const fd = fs.openSync(lockPath, 'wx', 0o600);
-        try { fs.writeFileSync(fd, String(process.pid)); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-        heldStateFiles.add(lockPath);
-        break;
-      } catch (error) {
-        if (error.code !== 'EEXIST') throw error;
-        let pid;
-        try { pid = Number(fs.readFileSync(lockPath, 'utf8')); } catch { throw new Error(`State file already in use: ${stateFile}`); }
-        if (!Number.isInteger(pid) || pid <= 0) throw new Error(`State file already in use: ${stateFile}`);
-        try { process.kill(pid, 0); } catch (e) {
-          if (e.code === 'ESRCH') { fs.unlinkSync(lockPath); continue; }
-        }
-        throw new Error(`State file already in use: ${stateFile}`);
-      }
-    }
-  }
+  const stateLock = stateFile ? acquireStateLock(stateFile) : null;
+  try {
   let saved = {};
   if (stateFile) {
     try { saved = JSON.parse(fs.readFileSync(stateFile, 'utf8')); }
-    catch (error) { if (error.code !== 'ENOENT') { if (lockPath) { fs.unlinkSync(lockPath); heldStateFiles.delete(lockPath); } throw error; } }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
   const revoked = new Map(saved.revoked || []);
   for (const [id, user] of saved.refresh || []) if (user.exp > clock()) refreshStore.set(id, user);
@@ -242,6 +293,7 @@ export function createKeyclognito(config) {
   let refreshLock = Promise.resolve();
   function saveState() {
     if (!stateFile) return;
+    stateLock.check();
     for (const [id, expiry] of revoked) if (expiry <= clock()) revoked.delete(id);
     for (const [id, session] of refreshStore) if (session.exp <= clock()) refreshStore.delete(id);
     const temp = `${stateFile}.${process.pid}.${randomUUID()}.tmp`;
@@ -251,6 +303,7 @@ export function createKeyclognito(config) {
         fs.writeFileSync(fd, text({ revoked: [...revoked], refresh: [...refreshStore], confirmed: [...confirmed], verifiedEmails: [...verifiedEmails] }));
         fs.fsyncSync(fd);
       } finally { fs.closeSync(fd); }
+      stateLock.check();
       fs.renameSync(temp, stateFile);
       const dir = fs.openSync(path.dirname(path.resolve(stateFile)), 'r');
       try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
@@ -262,7 +315,7 @@ export function createKeyclognito(config) {
   const reasons = { UserMigration: 'password and recovery stay in Keycloak', CustomMessage: 'messages stay in Keycloak', CustomEmailSender: 'messages stay in Keycloak', CustomSMSSender: 'messages stay in Keycloak', DefineAuthChallenge: 'custom challenges require a password or challenge path in Keycloak', CreateAuthChallenge: 'custom challenges require a password or challenge path in Keycloak', VerifyAuthChallengeResponse: 'custom challenges require a password or challenge path in Keycloak' };
   if (unsupported.length) {
     const message = `Configured triggers not run: ${unsupported.map((name) => `${name}: ${reasons[name] || 'unknown trigger'}`).join(', ')}`;
-    if (config.strictTriggers) { if (lockPath) { fs.unlinkSync(lockPath); heldStateFiles.delete(lockPath); } throw new Error(message); }
+    if (config.strictTriggers) throw new Error(message);
     (config.logger || console).error(message);
   }
 
@@ -1204,12 +1257,17 @@ export function createKeyclognito(config) {
   }
 
   function close() {
-    if (lockPath && heldStateFiles.has(lockPath)) { fs.unlinkSync(lockPath); heldStateFiles.delete(lockPath); }
+    if (stateLock && !closed) { closed = true; stateLock.close(); }
     const current = clock();
     for (const [id, expiry] of revoked) {
       if (expiry <= current) revoked.delete(id);
     }
   }
 
+  let closed = false;
   return { handler, close };
+  } catch (error) {
+    stateLock?.close();
+    throw error;
+  }
 }

@@ -94,7 +94,9 @@ const server = http.createServer((req, res) => app.handler(req, res));
 const port = Number(process.env.KCG_PORT || 9229);
 
 server.listen(port, '0.0.0.0', () => console.error(`keyclognito listening on ${port}`));
-process.on('SIGTERM', () => {
+function shutdown() {
   app.close();
   server.close();
-});
+}
+process.once('SIGTERM', shutdown);
+process.once('SIGINT', shutdown);
